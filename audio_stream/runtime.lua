@@ -33,7 +33,7 @@ do
     local MERGE_TO = 64 * 1048576
     local SYNC_MAX_RAW = 40960          -- <= 40 KiB raw (~0.2-4 ms Turbo LuaJIT) decodes synchronously on cold hit
     local C0_FLUSH_BYTES = 2 * 1048576  -- flush warmup Class 0/2 WAVs every 2 MiB (fast mount without excess GMA I/O)
-    local BG_FLUSH_BYTES = 4 * 1048576  -- batch background Class 1 WAVs up to 4 MiB per GMA mount
+    local BG_FLUSH_BYTES = 2 * 1048576  -- batch background Class 1 WAVs up to 2 MiB per GMA mount (lower Lua RAM)
 
     local budget = CreateClientConVar("gmoa_budget", "3", true, false,
         "Audio stream: max milliseconds of background decoding per frame", 1, 30)
@@ -414,7 +414,16 @@ do
             for r = 1, #it.e.refs do MOUNTED[it.e.refs[r]] = true end
             upgrade_waiters(it.e)
         end
+        if collectgarbage then collectgarbage("step", 32) end
         return true
+    end
+
+    local function is_vis_busy()
+        local gmos = rawget(_G, "GMOS")
+        if gmos and gmos.IsBootBusy and gmos.IsBootBusy() then return true end
+        local gmot = rawget(_G, "GMOT")
+        if gmot and gmot.IsUrgentBusy and gmot.IsUrgentBusy() then return true end
+        return false
     end
 
     local function want_c0(e)
@@ -502,21 +511,32 @@ do
         return nil, nil
     end
 
-    -- Checks if all GMOA sounds named by soundName are mounted (sync-decoding tiny ones);
-    -- returns (true, nil) if safe to call C++ engine, or (false, blocking_entry) if giant cold sound is decoding.
-    local function ready_or_shield(soundName)
+    -- Checks if all GMOA sounds named by soundName are mounted (sync-decoding tiny ones when idle);
+    -- when defer_burst=true (CreateSound during an active GMOS/GMOT visual spawn burst), avoids 40+
+    -- single-WAV sync MountGMA stalls by returning the genuine C++ CSoundPatch stub and batching into c0_queue.
+    local function ready_or_shield(soundName, defer_burst)
         if unmounted_n <= 0 then return true, nil end
         local e, sc = lookup_entries(soundName)
         if e then
-            if is_mounted(e) or ensure_sync(e) then return true, nil end
+            if is_mounted(e) then return true, nil end
+            if defer_burst then
+                want_c0(e)
+                return false, e
+            end
+            if ensure_sync(e) then return true, nil end
             return false, e
         end
         if sc then
             local blocker = nil
             for i = 1, #sc do
                 local se = BYREF[sc[i]]
-                if se and not is_mounted(se) and not ensure_sync(se) then
-                    blocker = blocker or se
+                if se and not is_mounted(se) then
+                    if defer_burst then
+                        want_c0(se)
+                        blocker = blocker or se
+                    elseif not ensure_sync(se) then
+                        blocker = blocker or se
+                    end
                 end
             end
             if blocker then return false, blocker end
@@ -568,7 +588,13 @@ do
                 if has_stubs then
                     local r = SWAPPED[self]; if r then return O.CSP_Play(r) end
                     local p = PENDING[self]
-                    if p then p.playing = true; p.stopped = false; return end
+                    if p then
+                        p.playing = true; p.stopped = false
+                        if (p.vol == nil or p.vol > 0.001) and p.entry and not p.entry.mounted then
+                            want(p.entry, true)
+                        end
+                        return
+                    end
                 end
                 return O.CSP_Play(self)
             end
@@ -582,6 +608,9 @@ do
                         p.playing = true; p.stopped = false
                         if vol ~= nil then p.vol = vol end
                         if pitch ~= nil then p.pitch = pitch end
+                        if (p.vol == nil or p.vol > 0.001) and p.entry and not p.entry.mounted then
+                            want(p.entry, true)
+                        end
                         return
                     end
                 end
@@ -593,7 +622,13 @@ do
                 if has_stubs then
                     local r = SWAPPED[self]; if r then return O.CSP_ChangeVolume(r, vol, delta) end
                     local p = PENDING[self]
-                    if p then if vol ~= nil then p.vol = vol end; return end
+                    if p then
+                        if vol ~= nil then p.vol = vol end
+                        if p.playing and vol and vol > 0.001 and p.entry and not p.entry.mounted then
+                            want(p.entry, true)
+                        end
+                        return
+                    end
                 end
                 return O.CSP_ChangeVolume(self, vol, delta)
             end
@@ -698,7 +733,7 @@ do
     O.CreateSound = O.CreateSound or _G.CreateSound
     if O.CreateSound then
         _G.CreateSound = function(ent, soundName, filter, ...)
-            local ok, blocker = ready_or_shield(soundName)
+            local ok, blocker = ready_or_shield(soundName, is_vis_busy())
             if ok then
                 return O.CreateSound(ent, soundName, filter, ...)
             end
@@ -771,18 +806,22 @@ do
         end
     end
 
-    -- ------------------------------------------------------------------ Universal entity & weapon urgent pre-decode
-    local function want_path(s)
+    -- ------------------------------------------------------------------ Universal entity & weapon pre-decode
+    -- Equipped weapons (as_urgent=true) go to urgent lane; newly spawned world entities/parked vehicles
+    -- (as_urgent=false) go to batched c0_queue (2 MiB/GMA) so spawning 15 cars triggers ~3 mounts, not 47!
+    local function want_path(s, as_urgent)
         if type(s) ~= "string" or s == "" then return end
         local e, sc = lookup_entries(s)
         if e then
-            want(e, true)
+            if as_urgent then want(e, true) else want_c0(e) end
         elseif sc then
-            for i = 1, #sc do want(BYREF[sc[i]], true) end
+            for i = 1, #sc do
+                if as_urgent then want(BYREF[sc[i]], true) else want_c0(BYREF[sc[i]]) end
+            end
         end
     end
 
-    local function scan_table_bounded(tbl, depth, seen, state)
+    local function scan_table_bounded(tbl, depth, seen, state, as_urgent)
         if depth <= 0 or state.n >= 128 or seen[tbl] then return end
         seen[tbl] = true
         for _, v in pairs(tbl) do
@@ -790,61 +829,61 @@ do
             if state.n > 128 then return end
             local tv = type(v)
             if tv == "string" then
-                if #v >= 5 and #v <= 260 then want_path(v) end
+                if #v >= 5 and #v <= 260 then want_path(v, as_urgent) end
             elseif tv == "table" and depth > 1 then
-                scan_table_bounded(v, depth - 1, seen, state)
+                scan_table_bounded(v, depth - 1, seen, state, as_urgent)
             end
         end
     end
 
-    local function scan_entity(ent)
+    local function scan_entity(ent, as_urgent)
         if not IsValid(ent) then return end
         local tbl = ent.GetTable and ent:GetTable() or ent
         if type(tbl) ~= "table" then return end
         if type(tbl.EngineSounds) == "table" then
             for _, d in pairs(tbl.EngineSounds) do
                 if type(d) == "table" then
-                    want_path(d.sound)
-                    want_path(d.sound_int)
+                    want_path(d.sound, as_urgent)
+                    want_path(d.sound_int, as_urgent)
                 end
             end
         end
-        want_path(tbl.HornSound)
+        want_path(tbl.HornSound, as_urgent)
         if type(tbl.SirenSound) == "string" then
-            want_path(tbl.SirenSound)
+            want_path(tbl.SirenSound, as_urgent)
         elseif type(tbl.SirenSound) == "table" then
             for _, s in pairs(tbl.SirenSound) do
-                if type(s) == "string" then want_path(s)
-                elseif type(s) == "table" then want_path(s.sound); want_path(s.sound_int) end
+                if type(s) == "string" then want_path(s, as_urgent)
+                elseif type(s) == "table" then want_path(s.sound, as_urgent); want_path(s.sound_int, as_urgent) end
             end
         end
         if type(tbl.TireSoundTypes) == "table" then
-            for _, s in pairs(tbl.TireSoundTypes) do want_path(s) end
+            for _, s in pairs(tbl.TireSoundTypes) do want_path(s, as_urgent) end
         end
         if ent.GetSound then
             local ok, s = pcall(ent.GetSound, ent)
-            if ok then want_path(s) end
+            if ok then want_path(s, as_urgent) end
         end
         if ent.GetSoundInterior then
             local ok, s = pcall(ent.GetSoundInterior, ent)
-            if ok then want_path(s) end
+            if ok then want_path(s, as_urgent) end
         end
         -- Generic bounded walk covers Glide, simfphys, ARC9, M9K & third-party entities/weapons
-        scan_table_bounded(tbl, 2, {}, { n = 0 })
+        scan_table_bounded(tbl, 2, {}, { n = 0 }, as_urgent)
     end
 
     hook.Add("OnEntityCreated", "gmoa_ent_scan", function(ent)
         if unmounted_n <= 0 or not IsValid(ent) then return end
         if timer and timer.Simple then
-            timer.Simple(0, function() scan_entity(ent) end)
+            timer.Simple(0, function() scan_entity(ent, false) end)
         else
-            scan_entity(ent)
+            scan_entity(ent, false)
         end
     end)
 
     hook.Add("PlayerSwitchWeapon", "gmoa_wep_scan", function(_ply, _oldWep, newWep)
         if unmounted_n <= 0 then return end
-        if IsValid(newWep) then scan_entity(newWep) end
+        if IsValid(newWep) then scan_entity(newWep, true) end
     end)
 
     -- ------------------------------------------------------------------ Manifest registration & Tiered Class 0/2 preload
@@ -940,6 +979,7 @@ do
     end
 
     -- ------------------------------------------------------------------ Budgeted non-blocking worker coroutine
+    local urg_pending, urg_pending_bytes = {}, 0
     local c0_pending, c0_pending_bytes = {}, 0
     local bg_pending, bg_pending_bytes = {}, 0
     local co = nil
@@ -947,6 +987,13 @@ do
 
     local function yield_check()
         if SysTime() > deadline then coroutine.yield() end
+    end
+
+    local function flush_urg()
+        if #urg_pending == 0 then return end
+        local items = urg_pending
+        urg_pending, urg_pending_bytes = {}, 0
+        mount_decoded_batch(items)
     end
 
     local function flush_c0()
@@ -974,6 +1021,7 @@ do
                     break
                 end
             end
+            if not e and #urg_pending > 0 then flush_urg() end
             if not e and #c0_queue > 0 then
                 while #c0_queue > 0 do
                     local cand = remove(c0_queue, 1)
@@ -996,6 +1044,7 @@ do
                 end
             end
             if not e then
+                if #urg_pending > 0 then flush_urg() end
                 if #c0_pending > 0 then flush_c0() end
                 if #bg_pending > 0 then flush_bg() end
                 coroutine.yield()
@@ -1003,7 +1052,11 @@ do
                 local wav, err = decode_entry_wav(e)
                 if wav then
                     if lane == 1 then
-                        mount_decoded_batch({ { e = e, wav = wav } })
+                        urg_pending[#urg_pending + 1] = { e = e, wav = wav }
+                        urg_pending_bytes = urg_pending_bytes + #wav
+                        if #urgent == 0 or #urg_pending >= 4 or urg_pending_bytes >= 262144 or SysTime() > deadline then
+                            flush_urg()
+                        end
                     elseif lane == 2 then
                         stats.warmup_n = stats.warmup_n + 1
                         c0_pending[#c0_pending + 1] = { e = e, wav = wav }
@@ -1026,17 +1079,32 @@ do
                     stats.failed = stats.failed + 1
                     print("[GMOA] decode failed " .. tostring(e.refs[1]) .. ": " .. tostring(err))
                 end
-                if SysTime() > deadline then coroutine.yield() end
+                if SysTime() > deadline then
+                    if #urg_pending > 0 then flush_urg() end
+                    coroutine.yield()
+                end
             end
         end
     end
 
+    local bg_skip = 0
     hook.Add("Think", "gmoa_stream", function()
-        if #urgent == 0 and #c0_queue == 0 and #bg_queue == 0 and #c0_pending == 0 and #bg_pending == 0 then return end
+        if #urgent == 0 and #urg_pending == 0 and #c0_queue == 0 and #bg_queue == 0 and #c0_pending == 0 and #bg_pending == 0 then return end
+        local has_urg = #urgent > 0 or #urg_pending > 0
+        -- Yield non-urgent audio warmup/prefetch while GMOS/GMOT are visibly booting spawned models/textures!
+        -- Active sounds (urgent lane + sync fast-path) always play immediately with zero delay.
+        if not has_urg and is_vis_busy() then return end
+        local has_c0 = #c0_queue > 0 or #c0_pending > 0
+        if not has_urg and not has_c0 then
+            if bg_skip > 0 then
+                bg_skip = bg_skip - 1
+                return
+            end
+        else
+            bg_skip = 0
+        end
         local now = SysTime()
         if not co or coroutine.status(co) == "dead" then co = coroutine.create(worker) end
-        local has_urg = #urgent > 0
-        local has_c0 = #c0_queue > 0
         local ft = RealFrameTime and math.Clamp(RealFrameTime(), 1 / 300, 1 / 15) or (1 / 60)
         local slice
         if has_urg then
@@ -1046,14 +1114,17 @@ do
             local cap = warmup_budget:GetFloat() / 1000
             slice = min(cap, max(0.45 * ft, 0.005))
         else
-            local cap = budget:GetFloat() / 1000
-            slice = min(cap, max(0.12 * ft, 0.0015))
+            local cap = min(budget:GetFloat(), 1.5) / 1000
+            slice = min(cap, max(0.06 * ft, 0.0010))
         end
         deadline = now + slice
         GMOA.SetYield(yield_check)
         local ok, err = coroutine.resume(co)
         GMOA.SetYield(nil)
         local spent = SysTime() - now
+        if not has_urg and not has_c0 and spent >= 0.0012 then
+            bg_skip = min(floor(spent * 1500), 12)
+        end
         if spent > stats.worst then stats.worst = spent end
         if not ok then
             print("[GMOA] worker error: " .. tostring(err))
@@ -1077,14 +1148,14 @@ do
     local function on_map()
         if unmounted_n > 0 then
             if ents and ents.GetAll then
-                for _, ent in ipairs(ents.GetAll()) do scan_entity(ent) end
+                for _, ent in ipairs(ents.GetAll()) do scan_entity(ent, false) end
             end
             if LocalPlayer then
                 local ok, lp = pcall(LocalPlayer)
                 if ok and IsValid(lp) and lp.GetWeapons then
                     local wok, weps = pcall(lp.GetWeapons, lp)
                     if wok and type(weps) == "table" then
-                        for _, w in ipairs(weps) do scan_entity(w) end
+                        for _, w in ipairs(weps) do scan_entity(w, true) end
                     end
                 end
             end
@@ -1098,6 +1169,7 @@ do
 
     hook.Add("InitPostEntity", "gmoa_stream", on_map)
     hook.Add("ShutDown", "gmoa_stream", function()
+        pcall(flush_urg)
         pcall(flush_c0)
         pcall(flush_bg)
         pcall(consolidate)

@@ -22,6 +22,7 @@ import ctypes
 import hashlib
 import lzma
 import math
+import re
 import struct
 import sys
 from collections import defaultdict
@@ -43,6 +44,8 @@ LOD1_MAX_TRIS = 35000
 LOD1_MIN_TARGET = 3000
 LOD1_MIN_SLOT_TRIS = 64
 LOD1_ABS_ERROR = 0.10        # 0.10 Source units (~2.5 mm) max geometric deviation -> zero interior/headliner poke-through
+LOD1_HIDDEN_ABS_ERROR = 0.80 # interior/engine/underbody slots viewed at >550u (NO PRUNE -> zero missing panels)
+LOD1_HIDDEN_TARGET_RATIO = 0.12
 LOD1_POS_Q = 1.0 / 16.0      # 0.0625u (~1.6 mm) -> crisp curved panels, zero staircase wobble or sliver flips
 LOD1_UV_Q = 1.0 / 512.0
 LOD1_DEADZONE = 0            # exact octahedral normals -> zero normal-banding / glare corruption
@@ -987,6 +990,36 @@ def _geom_boundary_locks(P_local: np.ndarray, lt: np.ndarray, pos_eps: float = 1
     return locked_w[w_of_v]
 
 
+_LOD1_EXT_GUARD_RE = re.compile(
+    r"(?:^|[/_\-])("
+    r"ext|exterior|glass|window|windshield|mirror|light|lamp|headlight|taillight|"
+    r"cloth|ceiling|headliner|roof|livery|polizei|police|cop|decal|plate|badge|emblem|tire|tyre|rim"
+    r")(?:$|[/_\-\d])",
+    re.I,
+)
+_LOD1_HIDDEN_RE = re.compile(
+    r"(?:^|[/_\-])("
+    r"interior|int|interieur|cockpit|cabin|salon|dash|dashboard|gauges?|dials?|speedo|tacho|clocks?|"
+    r"seats?|sitz|leather|alcantara|stitch|fabric|carpet|floor|pedal|pedals|steer|steering|shifter|console|"
+    r"engine|motor|radiator|intercooler|exhaust|muffler|manifold|"
+    r"underbody|undercarriage|unterboden|under_grill|chassis|susp|suspension|federung|axle|"
+    r"brake|caliper|rotor|brakedisk|trunk_details|trunk_int|w123_niz"
+    r")(?:$|[/_\-\d])",
+    re.I,
+)
+
+
+def _is_hidden_lod1_slot(mat_path: str) -> bool:
+    """Return True only for unambiguous interior/engine/undercarriage material slots (never exterior bodywork,
+    windows, lights, trim, or roof headliners). Lets LOD1 shrink hidden cold-decode geometry without touching
+    a single exterior pixel."""
+    cand = (mat_path or "").split("|", 1)[0].replace("\\", "/").lower()
+    leaf = cand.rsplit("/", 1)[-1]
+    if not leaf or _LOD1_EXT_GUARD_RE.search(leaf):
+        return False
+    return bool(_LOD1_HIDDEN_RE.search(leaf))
+
+
 def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray, oy: np.ndarray,
                      bone: np.ndarray, bones: list[dict], raw_mdl: bytes, paths: list[str], skins: list,
                      meshes: list, slots: list[int], uv_free: list[bool]) -> bytes:
@@ -1064,7 +1097,8 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
     target_total = min(LOD1_MAX_TRIS, max(LOD1_MIN_TARGET, int(round(m0_total * LOD1_TARGET_RATIO))))
     ratio = target_total / max(1, m0_total)
     lib = coarse._lib()
-    wts = np.array([0.4, 0.4, 0.4, 0.4, 0.4], np.float32)
+    wts_ext = np.array([0.4, 0.4, 0.4, 0.4, 0.4], np.float32)
+    wts_hid = np.array([0.15, 0.15, 0.15, 0.15, 0.15], np.float32)
 
     Pq_l1 = np.round(P / LOD1_POS_Q).astype(np.int32)
     Uq_l1 = np.round(U / LOD1_UV_Q).astype(np.int32)
@@ -1078,17 +1112,28 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
             P32 = np.ascontiguousarray(P[verts], np.float32)
             A32 = np.ascontiguousarray(np.c_[N[verts], U[verts]], np.float32)
             idx = np.ascontiguousarray(lt, np.uint32).ravel()
-            locks = np.ascontiguousarray(_geom_boundary_locks(P[verts], lt), np.uint8)
             dest = np.zeros_like(idx)
             err = ctypes.c_float(0)
-            tgt = max(LOD1_MIN_SLOT_TRIS, int(round(len(T) * ratio))) * 3
-            nidx = lib.meshopt_simplifyWithAttributes(
-                coarse._ptr(dest, ctypes.c_uint), coarse._ptr(idx, ctypes.c_uint), len(idx),
-                coarse._ptr(P32, ctypes.c_float), len(P32), 12,
-                coarse._ptr(A32, ctypes.c_float), 20, coarse._ptr(wts, ctypes.c_float), 5,
-                locks.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
-                tgt, LOD1_ABS_ERROR, meshopt.ERROR_ABSOLUTE, ctypes.byref(err),
-            )
+            mat_name = paths[sl] if sl < len(paths) else ""
+            if _is_hidden_lod1_slot(mat_name):
+                tgt = max(LOD1_MIN_SLOT_TRIS, int(round(len(T) * min(ratio, LOD1_HIDDEN_TARGET_RATIO)))) * 3
+                nidx = lib.meshopt_simplifyWithAttributes(
+                    coarse._ptr(dest, ctypes.c_uint), coarse._ptr(idx, ctypes.c_uint), len(idx),
+                    coarse._ptr(P32, ctypes.c_float), len(P32), 12,
+                    coarse._ptr(A32, ctypes.c_float), 20, coarse._ptr(wts_hid, ctypes.c_float), 5,
+                    None,
+                    tgt, LOD1_HIDDEN_ABS_ERROR, meshopt.ERROR_ABSOLUTE, ctypes.byref(err),
+                )
+            else:
+                locks = np.ascontiguousarray(_geom_boundary_locks(P[verts], lt), np.uint8)
+                tgt = max(LOD1_MIN_SLOT_TRIS, int(round(len(T) * ratio))) * 3
+                nidx = lib.meshopt_simplifyWithAttributes(
+                    coarse._ptr(dest, ctypes.c_uint), coarse._ptr(idx, ctypes.c_uint), len(idx),
+                    coarse._ptr(P32, ctypes.c_float), len(P32), 12,
+                    coarse._ptr(A32, ctypes.c_float), 20, coarse._ptr(wts_ext, ctypes.c_float), 5,
+                    locks.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
+                    tgt, LOD1_ABS_ERROR, meshopt.ERROR_ABSOLUTE, ctypes.byref(err),
+                )
             r = dest[:nidx].reshape(-1, 3).astype(np.int64)
             T_s = verts[r] if len(r) else T
         else:

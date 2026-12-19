@@ -20,7 +20,7 @@ from concurrent.futures import as_completed
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
-CORE_VERSION = 6
+CORE_VERSION = 7
 DEFAULT_TARGET_DB = 34.0
 DEFAULT_FILL_LEVELS = 2
 PLACEHOLDER_SIDE = 16

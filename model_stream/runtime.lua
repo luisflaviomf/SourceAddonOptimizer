@@ -7,7 +7,7 @@
 if SERVER then return end
 
 local VERSION = 10         -- GMOS stream format (encoder.VERSION); this runtime reads 6, 7, 8, 9 and 10
-local REVISION = 11        -- runtime behaviour: 2 = view models, material overrides, candidate materials;
+local REVISION = 12        -- runtime behaviour: 2 = view models, material overrides, candidate materials;
                            -- 3 = strips longer than one game mesh are cut (they froze the game);
                            -- 4 = bullet marks on the stream (the server part is server.lua);
                            -- 5 = format 7 (positions and UVs predicted along the strips);
@@ -16,7 +16,8 @@ local REVISION = 11        -- runtime behaviour: 2 = view models, material overr
                            -- 8 = format 9 (dual-graph + oct-fan + conformal UV + mirror/rot/pool + wheel bone-override);
                            -- 9 = format 10 (draw-call batching + lazy m>0 alt + adaptive LOD1 + shared wheel probe + fast LuaJIT);
                            -- 10 = zero-spike 1-slot aim scheduler + water-RT skip + GMC1 warm cache + stationary bone/probe cache;
-                           -- 11 = exact $color/$colorfix/$phongtint material-proxy parity across shared vehicle materials
+                           -- 11 = exact $color/$colorfix/$phongtint material-proxy parity across shared vehicle materials;
+                           -- 12 = multi-model boot burst + GMC1 cache fast-lane/ShutDown flush + small-part LZMA + IsBootBusy
 if GMOS and ((GMOS.VERSION or 0) > VERSION
              or ((GMOS.VERSION or 0) == VERSION and (GMOS.REVISION or 1) >= REVISION)) then
     -- an equal or newer runtime is already loaded: only merge this addon's manifest
@@ -38,7 +39,8 @@ local G = GMOS
 local cv_enable = CreateClientConVar("gmo_stream", "1", true, false, "Draw optimized model geometry streams")
 local cv_far = CreateClientConVar("gmo_stream_far", "2400", true, false, "Beyond this distance the coarse model is drawn")
 local cv_lod1 = CreateClientConVar("gmo_stream_lod1", "550", true, false, "Beyond this distance compact LOD1 is drawn (0 = always LOD0)")
-local cv_budget = CreateClientConVar("gmo_stream_budget_ms", "4", true, false, "Decode time per frame (initial boot)")
+local cv_budget = CreateClientConVar("gmo_stream_budget_ms", "12", true, false, "Decode time per frame (initial boot)")
+local cv_boot_ms = CreateClientConVar("gmo_stream_boot_ms", "14", true, false, "Boot-burst decode budget per frame (ms, 0 = use gmo_stream_budget_ms)")
 local cv_upgrade_ms = CreateClientConVar("gmo_stream_upgrade_ms", "2", true, false, "LOD1->LOD0 upgrade time per frame (ms)")
 local cv_cache_mb = CreateClientConVar("gmo_stream_cache_mb", "128", true, false, "MB of pre-decoded geometry cached in data/gmos/ (0 disables)")
 local cv_decals = CreateClientConVar("gmo_stream_decals", "1", true, false,
@@ -357,9 +359,11 @@ function V9.read_parts(raw, pos, path, yield)
     if nparts == 0 then return "", pos end
     local parts = {}
     for k = 1, nparts do
-        while FrameNumber() == part_frame do coroutine.yield() end
-        part_frame = FrameNumber()
         local sz = v9_u32(raw, pos)
+        if sz > 65536 then
+            while FrameNumber() == part_frame do coroutine.yield() end
+            part_frame = FrameNumber()
+        end
         parts[k] = util.Decompress(sub(raw, pos + 4, pos + 3 + sz))
         if not parts[k] then error("decompress failed " .. tostring(path)) end
         pos = pos + 4 + sz
@@ -1441,6 +1445,7 @@ function GMC.flush_one()
             GMC.evict_lru(final_p)
         end
     end
+    if collectgarbage then collectgarbage("step", 48) end
     return true
 end
 
@@ -1505,8 +1510,14 @@ function GMC.enqueue(st, sec, info, groups_list, gi_after_main, gi_after_alt)
     end
     local body = table.concat(parts)
     local full = body .. "1CMG" .. pu32(#body + 8)
-    if #GMC.q < 24 then
+    if #GMC.q < 128 then
         GMC.q[#GMC.q + 1] = { path = cpath, data = full }
+    end
+end
+
+function GMC.flush_all()
+    while #GMC.q > 0 do
+        if not GMC.flush_one() then break end
     end
 end
 
@@ -2898,13 +2909,22 @@ function G.ReadyLOD0(mdl)
     return st and (st.ready or st.failed) or false
 end
 
--- Single-slot aim-prioritized stream scheduler (at most 1 model steps per FrameNumber -> zero multi-car spikes!)
+-- Aim-prioritized scheduler:
+--   * Boot lane (lod1 / lod0_boot): cached GMC1 hits jump ahead and drain multiple models per frame
+--     within gmo_stream_budget_ms so spawn bursts finish in seconds instead of starving 1-per-frame.
+--   * Gameplay upgrade lane (lod0 / alt): strictly 1 car per frame at gmo_stream_upgrade_ms -> zero close-up spikes!
 local SCH = {
-    deadline = 0, req_t = 0, b_score = math.huge, u_score = math.huge,
-    frame = -1, think_seen = false, vm_frame = -1,
+    deadline = 0, req_t = 0, u_score = math.huge,
+    b_list = {}, b_seen = {},
+    frame = -1, think_seen = false, vm_frame = -1, boot_until = 0,
 }
 local function check_yield()
     if SysTime() >= SCH.deadline then coroutine.yield() end
+end
+
+function G.IsBootBusy()
+    return (SCH.a_st ~= nil and (SCH.a_kind == "lod1" or SCH.a_kind == "lod0_boot"))
+        or #SCH.b_list > 0 or RealTime() < SCH.boot_until
 end
 
 local function step_lod1(st)
@@ -2920,7 +2940,7 @@ local function step_lod1(st)
         ErrorNoHalt("[gmo_stream] lod1 " .. tostring(err) .. "\n")
     elseif st.lod1_ready or st.lod1_failed or coroutine.status(st.lod1_co) == "dead" then
         st.lod1_co = nil
-        if collectgarbage then collectgarbage("step", 16) end
+        if collectgarbage then collectgarbage("step", 32) end
     end
 end
 
@@ -2937,7 +2957,7 @@ local function step(st, include_alt)
         ErrorNoHalt("[gmo_stream] " .. tostring(err) .. "\n")
     elseif st.ready or st.failed or coroutine.status(st.co) == "dead" then
         st.co = nil
-        if collectgarbage then collectgarbage("step", 16) end
+        if collectgarbage then collectgarbage("step", 32) end
     end
 end
 
@@ -2954,7 +2974,7 @@ local function step_alt(st)
         ErrorNoHalt("[gmo_stream] alt " .. tostring(err) .. "\n")
     elseif st.alt_ready or st.alt_failed or coroutine.status(st.alt_co) == "dead" then
         st.alt_co = nil
-        if collectgarbage then collectgarbage("step", 16) end
+        if collectgarbage then collectgarbage("step", 32) end
     end
 end
 
@@ -2964,8 +2984,27 @@ function SCH.submit(st, kind, score, inc_alt)
         return
     end
     if kind == "lod1" or kind == "lod0_boot" then
-        if score < SCH.b_score then
-            SCH.b_st, SCH.b_kind, SCH.b_alt, SCH.b_score = st, kind, inc_alt or false, score
+        local eff = score
+        if GMC.enabled() and st.hdr23 and st.hdr23 ~= "" then
+            local ckey = (kind == "lod1") and "gmc_c_l1" or "gmc_c_l0"
+            local hit = st[ckey]
+            if hit == nil then
+                local sec = (kind == "lod1") and "l1" or ((inc_alt and st.has_alt) and "l0a" or "l0")
+                local cpath = GMC.key(st, sec)
+                hit = file.Exists(cpath, "DATA") and true or false
+                st[ckey] = hit
+            end
+            if hit then eff = eff * 0.02 - 10000 end
+        end
+        local rec = SCH.b_seen[st]
+        if rec then
+            if eff < rec.score then
+                rec.score, rec.kind, rec.alt = eff, kind, inc_alt or false
+            end
+        else
+            rec = { st = st, kind = kind, alt = inc_alt or false, score = eff }
+            SCH.b_seen[st] = rec
+            SCH.b_list[#SCH.b_list + 1] = rec
         end
     else
         if score < SCH.u_score then
@@ -2982,6 +3021,35 @@ function SCH.active_done()
     return st.ready or st.failed
 end
 
+function SCH.pop_best_boot()
+    local list = SCH.b_list
+    local n = #list
+    while n > 0 do
+        local best_i, best_s = 1, list[1].score
+        for i = 2, n do
+            local s = list[i].score
+            if s < best_s then best_i, best_s = i, s end
+        end
+        local rec = list[best_i]
+        list[best_i] = list[n]
+        list[n] = nil
+        n = n - 1
+        SCH.b_seen[rec.st] = nil
+        local done = (rec.kind == "lod1") and (rec.st.lod1_ready or rec.st.lod1_failed)
+            or (rec.st.ready or rec.st.failed)
+        if not done then return rec end
+    end
+    return nil
+end
+
+function SCH.clear_boot()
+    local list = SCH.b_list
+    if #list > 0 then
+        SCH.b_list = {}
+        SCH.b_seen = {}
+    end
+end
+
 function SCH.tick(fn)
     if SCH.frame == fn then return end
     SCH.frame = fn
@@ -2990,27 +3058,53 @@ function SCH.tick(fn)
         if SCH.active_done() then
             SCH.a_st, SCH.a_kind = nil, nil
         elseif (SCH.a_kind == "lod0" or SCH.a_kind == "alt") and (now - SCH.req_t) > 1.5
-               and (SCH.b_st ~= nil or SCH.u_st ~= nil) then
+               and (#SCH.b_list > 0 or SCH.u_st ~= nil) then
             if SCH.a_kind == "lod0" then SCH.a_st.co = nil else SCH.a_st.alt_co = nil end
             SCH.a_st, SCH.a_kind = nil, nil
         end
     end
     if not SCH.a_st then
-        if SCH.b_st then
-            SCH.a_st, SCH.a_kind, SCH.a_alt, SCH.req_t = SCH.b_st, SCH.b_kind, SCH.b_alt, now
+        local nxt = SCH.pop_best_boot()
+        if nxt then
+            SCH.a_st, SCH.a_kind, SCH.a_alt, SCH.req_t = nxt.st, nxt.kind, nxt.alt, now
         elseif SCH.u_st then
             SCH.a_st, SCH.a_kind, SCH.a_alt, SCH.req_t = SCH.u_st, SCH.u_kind, SCH.u_alt, now
         end
     end
-    SCH.b_st, SCH.b_score = nil, math.huge
     SCH.u_st, SCH.u_score = nil, math.huge
-    if SCH.a_st then
-        local ms = (SCH.a_kind == "lod1" or SCH.a_kind == "lod0_boot") and cv_budget:GetFloat() or cv_upgrade_ms:GetFloat()
+    local is_boot = SCH.a_st ~= nil and (SCH.a_kind == "lod1" or SCH.a_kind == "lod0_boot")
+    if is_boot then
+        SCH.boot_until = now + 0.35
+        local b_ms = cv_boot_ms:GetFloat()
+        local ms = cv_budget:GetFloat()
+        if b_ms > 0 and b_ms > ms then ms = b_ms end
         if ms < 0.25 then ms = 0.25 end
         SCH.deadline = SysTime() + ms * 0.001
-        if SCH.a_kind == "lod1" then
-            step_lod1(SCH.a_st)
-        elseif SCH.a_kind == "alt" then
+        local steps = 0
+        while SCH.a_st and (SCH.a_kind == "lod1" or SCH.a_kind == "lod0_boot") and steps < 16 do
+            steps = steps + 1
+            if SCH.a_kind == "lod1" then
+                step_lod1(SCH.a_st)
+            else
+                step(SCH.a_st, SCH.a_alt)
+            end
+            if SCH.active_done() then
+                SCH.a_st, SCH.a_kind = nil, nil
+                if SysTime() >= SCH.deadline then break end
+                local nxt = SCH.pop_best_boot()
+                if not nxt then break end
+                SCH.a_st, SCH.a_kind, SCH.a_alt, SCH.req_t = nxt.st, nxt.kind, nxt.alt, now
+            else
+                break
+            end
+        end
+        SCH.clear_boot()
+    elseif SCH.a_st then
+        SCH.clear_boot()
+        local ms = cv_upgrade_ms:GetFloat()
+        if ms < 0.25 then ms = 0.25 end
+        SCH.deadline = SysTime() + ms * 0.001
+        if SCH.a_kind == "alt" then
             step_alt(SCH.a_st)
         else
             step(SCH.a_st, SCH.a_alt)
@@ -3018,8 +3112,11 @@ function SCH.tick(fn)
         if SCH.active_done() then
             SCH.a_st, SCH.a_kind = nil, nil
         end
-    elseif #GMC.q > 0 and now >= GMC.next_w then
-        GMC.next_w = now + 0.15
+    else
+        SCH.clear_boot()
+    end
+    if #GMC.q > 0 and now >= GMC.next_w and (not SCH.a_st or SysTime() < SCH.deadline) then
+        GMC.next_w = now + 0.08
         GMC.flush_one()
     end
 end
@@ -4541,11 +4638,16 @@ function meta:DrawModel(flags)
     return ORIG(self, flags)
 end
 
--- Advance at most ONE queued model per frame (using aim-prioritized candidates gathered from the frame's DrawModels)
+-- Advance boot burst or single gameplay LOD0 upgrade per frame (aim-prioritized from DrawModel)
 hook.Add("Think", "gmo_stream_sched", function()
     SCH.think_seen = true
     if not cv_enable:GetBool() then return end
     SCH.tick(FrameNumber())
+end)
+
+-- Persist any remaining queued GMC1 disk-cache files on exit / map change so Session 2 gets 100% cache hits
+hook.Add("ShutDown", "gmo_stream_gmc_flush", function()
+    pcall(GMC.flush_all)
 end)
 
 -- free short-lived decoded def tables quickly (5s TTL) & unused IMeshes after 5 minutes

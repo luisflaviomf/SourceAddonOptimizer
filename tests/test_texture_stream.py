@@ -788,7 +788,7 @@ def test_lua_runtime_shows_cached_textures_a_few_per_frame_and_the_background_on
     assert all(e.state == 3 for e in g2.GMOT.Entries.values())
     for m in vmts:
         assert _shown(g2, m) == _stream_name(g2, slug, m)
-    assert max(g2.ENGINE.values()) <= 2                 # 6 ms of a 20 ms frame, 4 ms per call
+    assert max(g2.ENGINE.values()) <= 3                 # 9 ms (0.45 * 20 ms frame), 4 ms per call
     frames = {bytes(name).decode(): frame for frame, name in (tuple(s.values()) for s in g2.SETS.values())}
     fx = sorted(frames[m] for m in ("effects/flash", "effects/smoke", "effects/spark"))
     assert fx[1] - fx[0] >= 3 and fx[2] - fx[1] >= 3    # 8 ms of engine calls, then 72 ms of rest
@@ -1524,7 +1524,7 @@ def test_lua_runtime_on_entity_created_prewarm_and_deferred_model(tmp_path, monk
     }
     root, slug = _setup_phase_b_addon(tmp_path, monkeypatch, models, seed0=310)
     rt, g = _boot_runtime(root, slug, [v[0] for v in models.values()])
-    assert g.GMOT.CORE == 6 == texture_stream.CORE_VERSION
+    assert g.GMOT.CORE == 7 == texture_stream.CORE_VERSION
 
     # Queue car_old normally, then spawn car_new via OnEntityCreated -> car_new jumps to front
     g.GMOT.Want(b"models/car_old.mdl")
@@ -1849,6 +1849,54 @@ def test_classify_does_not_treat_model_refract_materials_as_effect_class():
     cls = texture_stream.classify(ours, set(), refs, shaders, [])
     assert cls["models/diggercars/car/headlight_glass"] == texture_stream.CLASS_OTHER
     assert cls["effects/spark_refract"] == texture_stream.CLASS_EFFECT
+
+
+def test_core7_solid_pack_locality_and_gmos_boot_cooperation(tmp_path, monkeypatch):
+    """CORE 7 exposes GMOT.IsUrgentBusy(), defers pure background prefetch while GMOS.IsBootBusy() is true
+    (strict-globals safe via rawget), and drains interleaved textures sharing an unpacked solid pack first."""
+    models = {
+        "models/car_a.mdl": ("models/pack/a1", 256),
+        "models/car_b.mdl": ("models/pack/b1", 256),
+    }
+    root, slug = _setup_phase_b_addon(tmp_path, monkeypatch, models, seed0=450)
+    coop_stub = rb"""
+    BOOT_BUSY = true
+    rawset(_G, "GMOS", { IsBootBusy = function() return BOOT_BUSY end })
+    """
+    rt, g = _boot_runtime(root, slug, [v[0] for v in models.values()], before_strict=coop_stub)
+    assert g.GMOT.CORE == 7 == texture_stream.CORE_VERSION
+    assert g.GMOT.IsUrgentBusy() is False
+
+    # Queue background prefetch while GMOS is visibly booting -> pure_bg must yield (0 decodes!)
+    g.HOOKS[b"InitPostEntity/gmot_stream"]()
+    for t in list(g.TIMERS.values()):
+        t()
+    # Mark all entries class 1 so queue_later enqueues them as background work
+    rt.execute(b"for _, e in ipairs(GMOT.Entries) do e.cls = 1; e.in_later = nil end")
+    for t in list(g.TIMERS.values()):
+        t()
+    think = g.HOOKS[b"Think/gmot_stream"]
+    for _ in range(20):
+        think()
+    assert g.GMOT.Stats.decoded == 0
+
+    # Urgent on-screen request still proceeds immediately even while GMOS is booting!
+    g.GMOT.Want(b"models/car_a.mdl")
+    assert g.GMOT.IsUrgentBusy() is True
+    for _ in range(200):
+        think()
+        if not g.GMOT.IsUrgentBusy():
+            break
+    assert g.GMOT.Stats.decoded >= 1
+    assert g.GMOT.IsUrgentBusy() is False
+
+    # Once GMOS boot completes, background work resumes cleanly
+    g.BOOT_BUSY = False
+    for _ in range(200):
+        think()
+        if all(e.state == 3 for e in g.GMOT.Entries.values()):
+            break
+    assert all(e.state == 3 for e in g.GMOT.Entries.values())
 
 
 

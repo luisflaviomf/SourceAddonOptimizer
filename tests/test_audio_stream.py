@@ -1432,6 +1432,65 @@ def test_warm_session_zero_gc_fast_paths_for_csp_emitsound_and_entity_spawn(tmp_
     assert len(neg2) == 0
 
 
+def test_core4_entity_spawn_batched_c0_and_visual_boot_yield(tmp_path):
+    """CORE 4 routes OnEntityCreated vehicle sounds into batched c0_queue (avoiding 1-WAV-per-MountGMA storms),
+    yields c0/bg decoding while GMOS.IsBootBusy() or GMOT.IsUrgentBusy() is active, yet still serves urgent
+    playback/CreateSound immediately."""
+    addon = _build_mini_addon(tmp_path)
+    rep = audio_stream.optimize_addon(addon, profile="ultra_clean", jobs=2)
+    lua_src = audio_stream.runtime_path(addon, rep["slug"]).read_text(encoding="utf-8")
+    data_dir = tmp_path / "core4_data"
+    lua, _vfs, neg, _calls, _ = _setup_mock_gmod_lua(addon, data_dir, is_server=False)
+    lua.execute(lua_src)
+    gmoa = lua.globals().GMOA
+    assert gmoa.CORE == 4 == audio_stream.CORE_VERSION
+
+    # Simulate GMOS actively booting spawned cars
+    lua.execute(
+        """
+        _G.GMOS = { IsBootBusy = function() return _VIS_BUSY end }
+        _VIS_BUSY = true
+        local car = _MAKE_ENT({
+            EngineSounds = { { sound = "lvs/engine_idle.wav" }, { sound = "lvs/plane_giant.wav" } },
+        })
+        hook.Call("OnEntityCreated", car)
+        """
+    )
+    urg_n, c0_n, _bg_n = gmoa.QueueDepths()
+    # Parked car entity scan goes into batched c0_queue, NOT urgent 1-per-mount!
+    assert urg_n == 0 and c0_n >= 2
+
+    # CreateSound + PlayEx(0, 100) (volume 0 parked LVS engine!) during visual boot must NOT sync-mount or promote to urgent!
+    mounts_before = gmoa.Stats.mounts
+    dec_before = gmoa.Stats.decoded
+    lua.execute(
+        """
+        local car2 = _MAKE_ENT({})
+        _STUB_IDLE = CreateSound(car2, "lvs/engine_idle.wav")
+        _STUB_IDLE:PlayEx(0, 100)
+        """
+    )
+    urg_after_v0, _, _ = gmoa.QueueDepths()
+    assert urg_after_v0 == 0 and gmoa.Stats.sync_hits == 0 and gmoa.Stats.mounts == mounts_before
+
+    # While GMOS is booting, non-urgent c0_queue yields (0 decodes/mounts!)
+    for _ in range(10):
+        lua.execute("hook.Call('Think')")
+    assert gmoa.Stats.decoded == dec_before and gmoa.Stats.mounts == mounts_before
+
+    # Once GMOS boot finishes, c0_queue drains both sounds in ONE batched MountGMA!
+    lua.execute("_VIS_BUSY = false")
+    for _ in range(100):
+        lua.execute("hook.Call('Think')")
+        _, c0_rem, _ = gmoa.QueueDepths()
+        if c0_rem == 0:
+            break
+    assert gmoa.IsMounted("lvs/engine_idle.wav") is True
+    assert gmoa.IsMounted("lvs/plane_giant.wav") is True
+    assert gmoa.Stats.mounts - mounts_before == 1  # single batched GMA for both sounds!
+    assert len(neg) == 0
+
+
 
 
 

@@ -33,8 +33,10 @@ local ITEX_NAME = ITEX and ITEX.GetName
 local PREVIEW = 512             -- bigger textures get a preview first (the encoder's preview size)
 local FULL_PX = 200             -- on-screen diameter from which an entity's textures go to full resolution
 local DIR = "gmot"              -- data/gmot: GMAs of this session
-local budget = CreateClientConVar("gmot_budget", "6", true, false,
+local budget = CreateClientConVar("gmot_budget", "12", true, false,
     "Texture stream: at most this many milliseconds of decoding per frame", 1, 50)
+local boot_budget = CreateClientConVar("gmot_boot_budget", "16", true, false,
+    "Texture stream: urgent on-screen decode budget per frame (ms, 0 = use gmot_budget)", 0, 50)
 local prefetch = CreateClientConVar("gmot_prefetch", "1", true, false,
     "Texture stream: decode in the background the textures no model shows (effects first, then the rest)", 0, 1)
 local prefetch_mb = CreateClientConVar("gmot_prefetch_mb", "256", true, false,
@@ -287,6 +289,7 @@ local function look_inside(name, k, full)
     end
 end
 local function look_some(n)
+    local t_stop = SysTime() + 0.002
     for _ = 1, math.min(#look, n) do
         local it = table.remove(look)
         local ok, err = pcall(look_inside, it[1], it[2], it[3])
@@ -294,6 +297,7 @@ local function look_some(n)
             stats.look_error = tostring(err)
             print("[GMOT] material " .. tostring(it[1]) .. ": " .. stats.look_error)
         end
+        if SysTime() >= t_stop then break end
     end
 end
 
@@ -461,7 +465,7 @@ end
 -- they are mounted (their textures are then applied, not decoded); anything else in data/gmot is a leftover
 -- and is deleted (a file this game process has mounted cannot be deleted and stays).
 local CACHE_INDEX = DIR .. "/cache.txt"
-local MERGE_TO = 64 * 1048576   -- merged GMAs up to this size
+local MERGE_TO = 16 * 1048576   -- merged GMAs up to 16 MiB (fast shutdown consolidation & warm lookup)
 local cache = {}
 do
     local raw = file.Read(CACHE_INDEX, "DATA")
@@ -606,6 +610,9 @@ local function cache_start()
         if mount("data/" .. DIR .. "/" .. name) then
             cache[name][2] = os.time()
             mounted = mounted + 1
+            -- Touch first cached VTF behind the loading screen to prime OS/GMA file handle before gameplay
+            local first_f = cache[name][4]
+            if type(first_f) == "string" and first_f ~= "" then pcall(file.Read, first_f, "GAME") end
         else
             file.Delete(DIR .. "/" .. name)
             cache[name] = nil
@@ -655,8 +662,10 @@ end
 
 local pending, pending_bytes, pending_t0 = {}, 0, 0
 local pending_urgent = false    -- something in `pending` is waited for on screen
+local pending_has_prev = false  -- a preview (drop == e.P) sits in `pending` waiting to go up before full res
 local idle = true               -- the worker waits for work (not halfway through a batch)
 local background = false        -- the decode in progress is not for the screen: dropped when the screen needs something
+local in_urgent = false         -- the worker is mid-step on an urgent screen decode/apply/flush
 local PREEMPT = "gmot: preempted"
 local planes_kept = 0           -- previews whose planes wait for their full decode
 local function urgent_work() return #previews > 0 or #queue > 0 end
@@ -670,7 +679,7 @@ local function flush()
         bytes = bytes + #p.vtf
     end
     local done = pending
-    pending, pending_bytes, pending_urgent = {}, 0, false
+    pending, pending_bytes, pending_urgent, pending_has_prev = {}, 0, false, false
     step("write")
     local t0 = SysTime()
     local first = files[1].name
@@ -700,12 +709,14 @@ local function flush()
             if p.bg and not e.in_hi then applies_bg[#applies_bg + 1] = e else push(applies, e, false, e.held) end
         end
     end
+    if collectgarbage then collectgarbage("step", 32) end
 end
 
--- Solid GMOP pack LRU (2 slots, cleared on idle) & Delta base-plane LRU (3 slots, cleared on idle)
-local read_blob, get_base_planes, clear_decode_caches
+-- Solid GMOP pack LRU (4 slots + pack-locality picker, cleared on idle) & Delta base-plane LRU (3 slots)
+local read_blob, get_base_planes, clear_decode_caches, pop_by_pack
 do
     local pack_lru, base_lru = {}, {}
+    local last_blob = nil
     read_blob = function(e)
         local sl = e.slice
         if not sl then return file.Read(e.blob, "GAME") end
@@ -715,6 +726,7 @@ do
                 local hit = table.remove(pack_lru, k)
                 table.insert(pack_lru, 1, hit)
                 raw = hit.raw
+                last_blob = e.blob
                 break
             end
         end
@@ -723,9 +735,27 @@ do
             if not packed then return nil end
             raw = GMOT.UnpackSolid(packed)
             table.insert(pack_lru, 1, { path = e.blob, raw = raw })
-            if #pack_lru > 6 then table.remove(pack_lru) end
+            if #pack_lru > 4 then table.remove(pack_lru) end
+            last_blob = e.blob
         end
         return raw:sub(sl[1] + 1, sl[1] + sl[2])
+    end
+    -- Drain entries sharing the already-unpacked solid pack first (eliminates redundant LZMA unpacks!)
+    -- while keeping held weapons strictly at index 1.
+    pop_by_pack = function(list)
+        local n = #list
+        if n <= 1 then return table.remove(list, 1) end
+        if list[1].held then return table.remove(list, 1) end
+        if last_blob then
+            local lim = n < 64 and n or 64
+            for k = 1, lim do
+                local cand = list[k]
+                if cand.slice and cand.blob == last_blob then
+                    return table.remove(list, k)
+                end
+            end
+        end
+        return table.remove(list, 1)
     end
     get_base_planes = function(base_e)
         if base_e.planes and base_e.planes.level == 0 and base_e.planes.planes then
@@ -748,6 +778,7 @@ do
     clear_decode_caches = function()
         pack_lru = {}
         base_lru = {}
+        last_blob = nil
         if GMOT.ClearScratch then GMOT.ClearScratch() end
     end
 end
@@ -767,26 +798,33 @@ local function work()
     while true do
         local e, drop, urgent, src, again = nil, 0, true, nil, false
         if #applies > 0 then
+            in_urgent = true
             apply_next(applies)
+            in_urgent = false
         elseif #previews > 0 then
-            e = table.remove(previews, 1)
+            in_urgent = true
+            e = pop_by_pack(previews)
             e.in_prev = false
             drop = e.P
         elseif #queue > 0 then
-            e = table.remove(queue, 1)
+            in_urgent = true
+            e = pop_by_pack(queue)
             if e.P >= 2 and math.min(e.lvl or 99, e.cached or 99) > 1 and not e.half and not has(e.name) then
                 -- 2048 and up: the half size first (a quarter of the work), then the full one
                 e.half, drop, again = true, 1, true
             end
         elseif #applies_bg > 0 and SysTime() >= rest_until then
+            in_urgent = false
             apply_next(applies_bg, true)
         elseif #low > 0 then
             -- named by Lua only: big textures up to the preview (drawing them asks for more)
-            e, urgent, src = table.remove(low, 1), false, low
+            in_urgent = false
+            e, urgent, src = pop_by_pack(low), false, low
             e.in_lo = false
             if e.in_hi then e = nil elseif e.side > PREVIEW and not e.want_full then drop = e.P end
         elseif #later > 0 then
-            e, urgent, src = table.remove(later, 1), false, later
+            in_urgent = false
+            e, urgent, src = pop_by_pack(later), false, later
             if e.state then
                 e = nil
             else
@@ -795,6 +833,7 @@ local function work()
                 if e.side > PREVIEW then drop = e.P end
             end
         elseif #applies_bg > 0 then
+            in_urgent = false
             coroutine.yield()           -- only background applies left, and they rest
         end
         if e and (e.state == 3 or e.state == -1 or drop >= math.min(e.lvl or 99, e.cached or 99)) then
@@ -864,6 +903,7 @@ local function work()
                 if #pending == 0 then pending_t0 = SysTime() end
                 pending[#pending + 1] = { e = e, vtf = vtf, drop = drop, bg = not urgent }
                 if urgent then pending_urgent = true end
+                if drop > 0 and drop == e.P then pending_has_prev = true end
                 pending_bytes = pending_bytes + #vtf
             else
                 stats.failed = stats.failed + 1
@@ -872,17 +912,20 @@ local function work()
             end
         end
         -- previews go up as soon as the last one is decoded (before any full texture), what the screen waits
-        -- for as soon as its queue is empty; otherwise (and for the background) in batches
+        -- for as soon as its queue is empty; otherwise (and for the background) in larger batches (fewer MountGMA stalls)
         if #pending > 0 then
             local age = SysTime() - pending_t0
             local busy = #previews > 0
-            local flush_age = busy and 1.5 or (pending_urgent and 3 or 8)
-            if (not busy and pending_urgent and (#queue == 0 or pending[#pending].drop > 0))
+            local flush_age = busy and 2.0 or (pending_urgent and 2.5 or 8)
+            if (not busy and pending_urgent and (#queue == 0 or pending_has_prev))
                     or (not busy and #queue == 0 and #low == 0 and #later == 0)
-                    or pending_bytes >= (busy and 3000000 or 6000000) or age > flush_age then
+                    or pending_bytes >= (busy and 4000000 or 8000000) or age > flush_age then
+                in_urgent = pending_urgent
                 flush()
+                in_urgent = false
             end
         end
+        in_urgent = false
         if not e and #previews == 0 and #queue == 0 and #applies == 0 and #applies_bg == 0 and #low == 0
                 and #later == 0 then
             clear_decode_caches()
@@ -1492,7 +1535,8 @@ hook.Add("Think", "gmot_stream", function()
     VRAM.scan_now = now
     did = ""
     local ok_scan, err_scan = pcall(scan, now)
-    if #look > 0 then look_some(4) end
+    local waiting = urgent_work() or #applies > 0 or in_urgent or pending_urgent
+    if #look > 0 then look_some(waiting and 2 or 4) end
     if VRAM.bytes > 0 and now >= VRAM.next_sweep then pcall(vram_sweep, now) end
     timed("scan", now)
     local t_scan = SysTime() - now
@@ -1500,7 +1544,6 @@ hook.Add("Think", "gmot_stream", function()
         stats.scan_error = tostring(err_scan)
         print("[GMOT] scan: " .. stats.scan_error)
     end
-    local waiting = urgent_work() or #applies > 0
     if idle and not waiting and #pending == 0 and #low == 0 and #later == 0 and #applies_bg == 0 then
         bg_skip_frames = 0
         stats.frame, stats.frame_what = t_scan, "scan"
@@ -1508,6 +1551,11 @@ hook.Add("Think", "gmot_stream", function()
     end
     local pure_bg = not waiting and #low == 0
     if pure_bg then
+        local gmos = rawget(_G, "GMOS")
+        if gmos and gmos.IsBootBusy and gmos.IsBootBusy() then
+            stats.frame, stats.frame_what = t_scan, "scan"
+            return
+        end
         if bg_skip_frames > 0 then
             bg_skip_frames = bg_skip_frames - 1
             stats.frame, stats.frame_what = t_scan, "scan"
@@ -1522,10 +1570,22 @@ hook.Add("Think", "gmot_stream", function()
     -- above 60 (a fast PC shows the textures sooner and stays at 60 or more meanwhile).
     -- Pure background prefetch (unspawned assets) stays tightly capped and rests between bursts so steady FPS stays flat.
     local hot = (applies[1] and applies[1].held) or (previews[1] and previews[1].held) or (queue[1] and queue[1].held)
-    local ft = math.Clamp(RealFrameTime(), 1 / 300, 1 / 15)
-    local allow = (hot and 0.5 or waiting and 0.3 or pure_bg and 0.04 or 0.1) * ft
+    local raw_ft = RealFrameTime()
+    -- Right after a massive spawn/precache stall frame (>80 ms), defer O.SetTexture applies by 1 frame so
+    -- Source Engine's render thread drains its precache queue without a synchronous CMatSystem flush hitch.
+    if raw_ft > 0.08 and not hot and #applies > 0 and not in_urgent then
+        stats.frame, stats.frame_what = t_scan, "defer_hitch"
+        return
+    end
+    local ft = math.Clamp(raw_ft, 1 / 300, 1 / 15)
+    local allow = (hot and 0.65 or waiting and 0.55 or pure_bg and 0.04 or 0.1) * ft
     if waiting then allow = math.max(allow, 1 / 60 - (ft - (stats.frame or 0))) end
-    local cap_s = budget:GetFloat() / 1000
+    local b_ms = budget:GetFloat()
+    if waiting then
+        local bb = boot_budget:GetFloat()
+        if bb > b_ms then b_ms = bb end
+    end
+    local cap_s = b_ms / 1000
     if pure_bg then allow = math.min(allow, 0.0012) end
     deadline = now + math.min(cap_s, allow)
     yield_last, yield_last_mem = SysTime(), collectgarbage("count")
@@ -1638,4 +1698,5 @@ end)
 
 GMOT.Want = function(model) want_model(model) end
 GMOT.WantMaterial = want_material
+GMOT.IsUrgentBusy = function() return urgent_work() or #applies > 0 or in_urgent or pending_urgent end
 GMOT.Entries = ENTRIES
