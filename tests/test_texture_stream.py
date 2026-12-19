@@ -182,8 +182,9 @@ def test_stream_files_take_a_type_the_addon_packer_keeps(tmp_path, monkeypatch):
     s = _convert(root, monkeypatch)
     blobs = list((root / "data_static" / "gmot" / s["slug"]).iterdir())
     assert s["blob_ext"] == ".json" and s["packed"] and len(blobs) == 5 and all(p.suffix == ".json" for p in blobs)
-    lua = texture_stream.runtime_path(root, s["slug"]).read_text(encoding="utf-8")
-    man = json.loads(lua.split("util.JSONToTable([==[", 1)[1].split("]==])", 1)[0])
+    assert s["manifest"] == f"data_static/gmot/{s['slug']}_manifest.json"
+    assert (root / s["manifest"]).is_file()
+    man = texture_stream.read_manifest(root, s["slug"])
     assert all(t[0].endswith(".json") and (root / t[0]).is_file() for t in man["tex"])
     # nothing fits: the usual type, and the caller warns
     other = tmp_path / "other"
@@ -210,8 +211,8 @@ def test_convert_streams_every_dxt_texture_with_how_the_game_will_need_it(tmp_pa
     assert (root / "materials/models/car/small.vtf").read_bytes() == small_before
     lua = texture_stream.runtime_path(root, slug).read_text(encoding="utf-8")
     assert "if SERVER then AddCSLuaFile() return end" in lua and "GMOT.Register(MANIFEST)" in lua
-    payload = lua.split("util.JSONToTable([==[", 1)[1].split("]==])", 1)[0]
-    man = json.loads(payload)
+    assert f'file.Read("{s["manifest"]}", "GAME")' in lua
+    man = texture_stream.read_manifest(root, slug)
     by_ref = {t[1]: t for t in man["tex"]}
     i = man["tex"].index(by_ref["models/car/body"]) + 1
     j = man["tex"].index(by_ref["models/car/truck"]) + 1
@@ -470,8 +471,12 @@ def test_lua_runtime_decodes_mounts_and_points_the_material_at_the_stream(tmp_pa
 
 
 def _to_lua(rt, obj):
+    """Mirror real GMod util.JSONToTable(): numeric JSON object keys ("1", "42") become Lua numbers."""
     if isinstance(obj, dict):
-        return rt.table_from({k.encode(): _to_lua(rt, v) for k, v in obj.items()})
+        return rt.table_from({
+            (int(k) if isinstance(k, str) and k.isdigit() else k.encode()): _to_lua(rt, v)
+            for k, v in obj.items()
+        })
     if isinstance(obj, list):
         return rt.table_from([_to_lua(rt, v) for v in obj])
     if isinstance(obj, str):
@@ -1028,8 +1033,7 @@ def test_materials_are_read_the_way_the_game_reads_them(tmp_path, monkeypatch):
 def test_manifest_lists_every_material_value_that_names_a_texture(tmp_path, monkeypatch):
     root = _odd_addon(tmp_path)
     s = _convert(root, monkeypatch)
-    lua = texture_stream.runtime_path(root, s["slug"]).read_text(encoding="utf-8")
-    man = json.loads(lua.split("util.JSONToTable([==[", 1)[1].split("]==])", 1)[0])
+    man = texture_stream.read_manifest(root, s["slug"])
     by_ref = {t[1]: t for t in man["tex"]}
     assert by_ref["models/car/truck"][3] == ["models/car/truck", "$basetexture"]
     assert by_ref["models/car/body"][3] == ["models/car/body", "$basetexture"]
@@ -1076,3 +1080,677 @@ def test_lua_runtime_looks_inside_the_materials_on_screen(tmp_path, monkeypatch)
     assert bytes(other.tex[b"$texture2"]).decode() == _stream_name(g, slug, "models/car/truck")
     assert bytes(other.tex[b"$basetexture"]) == b"models/other_addon/paint"
     assert g.GMOT.Stats.found == 1
+
+
+# ------------------------------------------------------------------ GMOT v3 (Phase 2)
+def test_gmot_v3_native_dll_avx2_and_sse2_fallback_parity(monkeypatch):
+    """C++17 gmot_v3_native.dll AVX2 path, forced SSE2 fallback, and pure-Python fallback all match."""
+    from texture_stream import codec_v3 as v3, native_v3
+    if not native_v3.available():
+        pytest.skip("gmot_v3_native.dll not built")
+    assert native_v3.abi_version() == native_v3.EXPECTED_ABI_VERSION
+    assert native_v3.cpu_features() & 1  # SSE2 always present on x64
+
+    img = smooth_image(128, 128, seed=71)
+    y = np.ascontiguousarray(0.299 * img[..., 0] + 0.587 * img[..., 1] + 0.114 * img[..., 2] - 128.0)
+
+    native_v3.set_force_scalar(False)
+    rec_avx, m_avx, q_avx = v3.encode_plane_intra8(y, 12.0, 0, 0.25)
+    rrec_avx, rq_avx = v3.encode_plane_resid8(y, 14.0, 3, 0.25)
+    pack_avx = v3.pack_plane(m_avx, q_avx)
+
+    native_v3.set_force_scalar(True)
+    try:
+        rec_sse, m_sse, q_sse = v3.encode_plane_intra8(y, 12.0, 0, 0.25)
+        rrec_sse, rq_sse = v3.encode_plane_resid8(y, 14.0, 3, 0.25)
+        pack_sse = v3.pack_plane(m_sse, q_sse)
+    finally:
+        native_v3.set_force_scalar(False)
+
+    assert np.max(np.abs(rec_avx - rec_sse)) < 1e-11
+    assert np.array_equal(m_avx, m_sse) and np.array_equal(q_avx, q_sse)
+    assert np.max(np.abs(rrec_avx - rrec_sse)) < 1e-11 and np.array_equal(rq_avx, rq_sse)
+    assert pack_avx == pack_sse
+
+    # Pure-Python fallback matches native DLL
+    monkeypatch.setattr(native_v3, "_load", lambda: None)
+    rec_py, m_py, q_py = v3.encode_plane_intra8(y, 12.0, 0, 0.25)
+    pack_py = v3.pack_plane(m_py, q_py)
+    assert np.max(np.abs(rec_avx - rec_py)) < 1e-11
+    assert np.array_equal(m_avx, m_py) and np.array_equal(q_avx, q_py)
+    assert pack_avx == pack_py
+
+
+def test_gmot_v3_all_four_plane_modes_and_hq_vs_compact():
+    """GMOT v3 chooses & encodes YCbCr (4:2:0 & 4:4:4 + alpha), Grayscale, HemiOct, FullOct, and raw BGRA,
+    with byte-exact LuaJIT parity and Compact (31 dB) smaller than HQ (34 dB)."""
+    from texture_stream import choose_v3, codec_v3 as v3
+    rt = _lua()
+    rt.execute(STRICT_GLOBALS)
+    rt.execute((ROOT / "texture_stream" / "decoder.lua").read_bytes())
+    dec = rt.globals().GMOT.Decode
+
+    def verify(blob):
+        assert blob[:5] == b"GMOT\x03"
+        out = dec(blob, False)
+        lua_bytes = bytes(out[0] if isinstance(out, tuple) else out)
+        assert_same_vtf(lua_bytes, codec.lua_vtf(blob))
+        return read_vtf(lua_bytes)
+
+    # Color + alpha: HQ vs Compact
+    v_col, rgba_col = vtf_and_rgba(smooth_image(256, 256, alpha=True, seed=72), fmt=15)
+    c_hq = choose_v3.choose_v3(v_col, rgba_col, {"w": 1.0, "roles": {"base"}}, 34.0)
+    c_cmp = choose_v3.choose_v3(v_col, rgba_col, {"w": 1.0, "roles": {"base"}}, 31.0)
+    assert c_hq["mode"] == v3.MODE_YCBCR and c_hq["alpha"]
+    b_hq, _ = v3.encode_v3(v_col, rgba_col, mode=c_hq["mode"], sub_c=c_hq["sub_c"], keep_alpha=c_hq["alpha"],
+                           step=c_hq["step"], chroma_step=c_hq["chroma_step"], alpha_step=c_hq["alpha_step"])
+    b_cmp, _ = v3.encode_v3(v_col, rgba_col, mode=c_cmp["mode"], sub_c=c_cmp["sub_c"], keep_alpha=c_cmp["alpha"],
+                            step=c_cmp["step"], chroma_step=c_cmp["chroma_step"], alpha_step=c_cmp["alpha_step"])
+    assert len(b_cmp) <= len(b_hq)
+    out_hq = verify(b_hq)
+    assert (out_hq.width, out_hq.height, out_hq.fmt) == (256, 256, 15)
+    _, ssim_hq = v3.ssim_psnr_rgb(rgba_col[..., :3], decode_level(out_hq, 0)[..., :3].astype(np.float64))
+    assert ssim_hq >= 0.92
+
+    # Grayscale mode
+    gimg = smooth_image(128, 128, seed=73)
+    gimg[..., 1] = gimg[..., 0]
+    gimg[..., 2] = gimg[..., 0]
+    vg, rg = vtf_and_rgba(gimg, fmt=13)
+    cg = choose_v3.choose_v3(vg, rg, None, 34.0)
+    assert cg["mode"] == v3.MODE_GRAY
+    bg, _ = v3.encode_v3(vg, rg, mode=cg["mode"], sub_c=False, keep_alpha=False, step=cg["step"])
+    verify(bg)
+
+    # HemiOct tangent-space normal
+    y, x = np.mgrid[0:128, 0:128] / 128.0
+    nx, ny = 0.45 * np.sin(8 * x), 0.45 * np.cos(6 * y)
+    nz = np.sqrt(1.0 - nx * nx - ny * ny)
+    nimg = np.stack([(nx + 1) * 127.5, (ny + 1) * 127.5, (nz + 1) * 127.5, np.full_like(nx, 255)], -1)
+    vn, rn = vtf_and_rgba(nimg, fmt=13)
+    cn = choose_v3.choose_v3(vn, rn, {"w": None, "roles": {"normal"}}, 34.0)
+    assert cn["mode"] == v3.MODE_HEMIOCT
+    bn, _ = v3.encode_v3(vn, rn, mode=cn["mode"], sub_c=False, keep_alpha=False, step=cn["step"])
+    verify(bn)
+
+    # FullOct normal with nz < 0 (previously fell back to 3-plane color in GMOT v2!)
+    nimg_neg = nimg.copy()
+    nimg_neg[:32, :32, 2] = 50.0
+    vn2, rn2 = vtf_and_rgba(nimg_neg, fmt=13)
+    cn2 = choose_v3.choose_v3(vn2, rn2, {"w": None, "roles": {"normal"}}, 34.0)
+    assert cn2["mode"] == v3.MODE_FULLOCT
+    bn2, _ = v3.encode_v3(vn2, rn2, mode=cn2["mode"], sub_c=False, keep_alpha=False, step=cn2["step"])
+    verify(bn2)
+
+    # Raw BGRA8888
+    vr = read_vtf(make_raw_vtf(smooth_image(128, 64, alpha=True, seed=74), 12))
+    rr = decode_level(vr, 0).astype(np.float64)
+    cr = choose_v3.choose_v3(vr, rr, {"w": 1.0, "roles": {"base"}}, 34.0)
+    br, _ = v3.encode_v3(vr, rr, mode=cr["mode"], sub_c=cr["sub_c"], keep_alpha=cr["alpha"],
+                         step=cr["step"], chroma_step=cr["chroma_step"], alpha_step=cr["alpha_step"])
+    assert verify(br).fmt == 12
+
+
+def test_gmot_v3_single_level_1024_and_2048_pyramid_with_cache():
+    """<=1024px uses critically-sampled single-level (P=0) with preview cache promotion; >=2048px uses 2-level pyramid."""
+    from texture_stream import codec_v3 as v3
+    rt = _lua()
+    rt.execute(STRICT_GLOBALS)
+    rt.execute((ROOT / "texture_stream" / "decoder.lua").read_bytes())
+    dec = rt.globals().GMOT.Decode
+
+    # 1024x1024 single-level (P=0)
+    v1, r1 = vtf_and_rgba(smooth_image(1024, 1024, seed=75), fmt=13)
+    b1, _ = v3.encode_v3(v1, r1, mode=0, sub_c=True, keep_alpha=False, step=14.0, preview_side=1024)
+    assert b1[5] == 1  # single chunk, no 1.25x pyramid bloat!
+    cache1 = rt.table()
+    p1 = bytes(dec(b1, True, cache1)[0])
+    assert_same_vtf(p1, codec.lua_vtf(b1, preview=True))
+    assert (read_vtf(p1).width, read_vtf(p1).height) == (512, 512)
+    assert cache1.planes is not None and cache1.level == 0
+    f1 = bytes(dec(b1, False, cache1)[0])
+    assert_same_vtf(f1, codec.lua_vtf(b1, preview=False))
+    assert (read_vtf(f1).width, read_vtf(f1).height) == (1024, 1024)
+
+    # 2048x1024 2-level progressive pyramid (P=2: 512 -> 1024 -> 2048)
+    v2k, r2k = vtf_and_rgba(smooth_image(2048, 1024, seed=76), fmt=13)
+    b2k, _ = v3.encode_v3(v2k, r2k, mode=0, sub_c=True, keep_alpha=False, step=16.0, preview_side=1024)
+    assert b2k[5] == 3  # preview + half + full
+    cache2 = rt.table()
+    for pv, exp_size in ((True, (512, 256)), (1, (1024, 512)), (False, (2048, 1024))):
+        out = bytes(dec(b2k, pv, cache2)[0])
+        assert_same_vtf(out, codec.lua_vtf(b2k, preview=pv))
+        assert (read_vtf(out).width, read_vtf(out).height) == exp_size
+
+
+def _make_multi_dxt_vtf(slices, frames=1, faces=1, flags=0) -> bytes:
+    """Build a valid DXT1 VTF 7.2 cubemap (faces=6/7) or multi-frame animated texture (frames>1)."""
+    h, w = slices[0].shape[:2]
+    mips = max(w, h).bit_length()
+    hdr = bytearray(80)
+    hdr[0:4] = b"VTF\0"
+    struct.pack_into("<3I", hdr, 4, 7, 2, 80)
+    first_frame = 0xFFFF if faces == 6 else 0
+    struct.pack_into("<HHIHH", hdr, 16, w, h, flags, frames, first_frame)
+    struct.pack_into("<f", hdr, 48, 1.0)
+    struct.pack_into("<iBiBB", hdr, 52, 13, mips, -1, 0, 0)
+    struct.pack_into("<H", hdr, 63, 1)
+    cur = [s.astype(np.float64) for s in slices]
+    cw, ch = w, h
+    levels = []
+    for m in range(mips):
+        parts = [codec.lua_dxt1(codec.blocks(sl[..., :3], cw, ch)).tobytes() for sl in cur]
+        levels.append(b"".join(parts))
+        if m < mips - 1:
+            nxt = []
+            for sl in cur:
+                chs = [codec.down2(sl[..., c], cw, ch) for c in range(4)]
+                nxt.append(np.stack([n[0] for n in chs], -1))
+            cur = nxt
+            cw, ch = max(1, cw // 2), max(1, ch // 2)
+    return bytes(hdr) + b"".join(reversed(levels))
+
+
+def test_gmot_v3_cubemap_and_animated_streaming_in_luajit(tmp_path, monkeypatch):
+    """6-face cubemaps and multi-frame animated VTFs stream through GMOT v3 and decode identically in LuaJIT."""
+    from texlab.vtf import TEXTUREFLAGS_ENVMAP
+    root = tmp_path / "multi_addon"
+    mat = root / "materials" / "models" / "pack"
+    mat.mkdir(parents=True)
+    cube_slices = [smooth_image(128, 128, seed=80 + f) for f in range(6)]
+    anim_slices = [smooth_image(64, 64, seed=90 + f) for f in range(8)]
+    (mat / "env_cube.vtf").write_bytes(_make_multi_dxt_vtf(cube_slices, frames=1, faces=6, flags=TEXTUREFLAGS_ENVMAP))
+    (mat / "flame.vtf").write_bytes(_make_multi_dxt_vtf(anim_slices, frames=8, faces=1, flags=0))
+    (mat / "env_cube.vmt").write_text('"VertexLitGeneric" { "$envmap" "models/pack/env_cube" }')
+    (mat / "flame.vmt").write_text('"Sprite" { "$basetexture" "models/pack/flame" }')
+    (root / "models").mkdir()
+    (root / "models" / "prop.mdl").write_bytes(b"IDST")
+    monkeypatch.setattr(texture_stream, "_model_textures",
+                        lambda mdl, res: {"models/pack/env_cube", "models/pack/flame"})
+
+    s = texture_stream.convert(root, jobs=1, siblings=[], solid_min_group=99)
+    assert s["streamed"] == 2
+    slug = s["slug"]
+    # Placeholders preserve faces/frames cleanly at 4x4
+    ph_cube = read_vtf(mat / "env_cube.vtf")
+    ph_anim = read_vtf(mat / "flame.vtf")
+    assert ph_cube.faces == 6 and ph_cube.width == 4
+    assert ph_anim.frames == 8 and ph_anim.width == 4
+
+    rt = _lua()
+    g = rt.globals()
+    rt.execute(GMOD_STUBS)
+    files = rt.table()
+    for p in (root / "data_static").rglob("*.dat"):
+        files[p.relative_to(root).as_posix().encode()] = p.read_bytes()
+    g.FILES = files
+    g.ENTS = rt.table()
+    g.util.JSONToTable = lambda st: _to_lua(rt, json.loads(bytes(st).decode()))
+    g.Material(b"models/pack/env_cube").tex[b"$envmap"] = b"models/pack/env_cube"
+    g.Material(b"models/pack/flame").tex[b"$basetexture"] = b"models/pack/flame"
+    rt.execute(STRICT_GLOBALS)
+    rt.execute(texture_stream.runtime_path(root, slug).read_bytes())
+    g.ENTS = rt.table(rt.eval(b"setmetatable({ model = 'models/prop.mdl', valid = true }, ENTM)"))
+    think = g.HOOKS[b"Think/gmot_stream"]
+    for _ in range(300):
+        think()
+        if all(e.state == 3 for e in g.GMOT.Entries.values()):
+            break
+    assert all(e.state == 3 for e in g.GMOT.Entries.values())
+    gma = {}
+    for path in g.MOUNTED.values():
+        gma.update(_gma_files(bytes(g.WRITTEN[path[5:]])))
+    ids = {bytes(e.ref).decode(): e.i for e in g.GMOT.Entries.values()}
+    for ref, exp_fr, exp_fc in (("models/pack/env_cube", 1, 6), ("models/pack/flame", 8, 1)):
+        vtf_b = gma[f"materials/gmot/{slug}/{ids[ref]}.vtf"]
+        blob = (root / "data_static" / "gmot" / slug / f"{ids[ref]}.dat").read_bytes()
+        assert_same_vtf(vtf_b, codec.lua_vtf(blob))
+        rv = read_vtf(vtf_b)
+        assert (rv.frames, rv.faces) == (exp_fr, exp_fc)
+
+
+def test_gmot_v3_solid_pack_delta_and_dedup_end_to_end_in_luajit(tmp_path, monkeypatch):
+    """Solid GMOP per-car packing, cross-texture affine delta, and within-addon dedup all work end-to-end
+    in LuaJIT under STRICT_GLOBALS (both cold decode and warm GMA cache)."""
+    root = tmp_path / "car_pack"
+    mat = root / "materials" / "models" / "pack" / "e46"
+    mat.mkdir(parents=True)
+    # Rich multi-frequency car skin (large enough standalone >5 KiB so cross-texture delta pays off cleanly!)
+    yy, xx = np.mgrid[0:256, 0:256]
+    base_img = smooth_image(256, 256, seed=101)
+    stripes = (40.0 * np.sin(0.35 * xx + 0.25 * yy) * np.cos(0.42 * yy - 0.18 * xx)
+               + 25.0 * (((xx // 16 + yy // 16) % 2) * 2 - 1))
+    base_img[..., :3] = np.clip(base_img[..., :3] + stripes[..., None], 0, 255)
+    # Create 8 textures in one car folder: 1 base, 1 affine-tinted livery variant, 1 exact duplicate, 5 others
+    (mat / "skin_base.vtf").write_bytes(make_dxt_vtf(base_img, 13))
+    livery = base_img.copy()
+    livery[..., :3] = np.clip(base_img[..., :3] * 0.8 + 30.0, 0, 255)
+    livery[90:115, 95:145, :3] = [220, 40, 40]  # small badge difference
+    (mat / "skin_livery.vtf").write_bytes(make_dxt_vtf(livery, 13))
+    (mat / "skin_dup.vtf").write_bytes((mat / "skin_base.vtf").read_bytes())
+    refs = ["models/pack/e46/skin_base", "models/pack/e46/skin_livery", "models/pack/e46/skin_dup"]
+    for k in range(5):
+        nm = f"part_{k}"
+        (mat / f"{nm}.vtf").write_bytes(make_dxt_vtf(smooth_image(256, 256, seed=110 + k), 13))
+        refs.append(f"models/pack/e46/{nm}")
+    for r in refs:
+        stem = r.rsplit("/", 1)[-1]
+        (mat / f"{stem}.vmt").write_text(f'"VertexLitGeneric" {{ "$basetexture" "{r}" }}')
+    (root / "models").mkdir()
+    (root / "models" / "e46.mdl").write_bytes(b"IDST")
+    monkeypatch.setattr(texture_stream, "_model_textures", lambda mdl, res: set(refs))
+
+    s = texture_stream.convert(root, jobs=1, siblings=[], solid_min_group=4, enable_delta=True)
+    slug = s["slug"]
+    assert s["streamed"] == 8
+    assert s["dedup_saved"] > 0
+    assert s["delta_count"] >= 1 and s["delta_saved"] > 0
+    assert s["solid_packs"] >= 1
+    assert s["blobs"] == sum(p.stat().st_size for p in (root / "data_static" / "gmot" / slug).iterdir())
+
+    # Cold LuaJIT session: decodes solid-packed + delta + dedup textures with 0 failures!
+    rt = _lua()
+    g = rt.globals()
+    rt.execute(GMOD_STUBS)
+    files = rt.table()
+    for p in (root / "data_static").rglob("*.dat"):
+        files[p.relative_to(root).as_posix().encode()] = p.read_bytes()
+    g.FILES = files
+    g.ENTS = rt.table()
+    g.util.JSONToTable = lambda st: _to_lua(rt, json.loads(bytes(st).decode()))
+    g.util.TableToJSON = lambda t: json.dumps(_from_lua(t)).encode()
+    for r in refs:
+        g.Material(r.encode()).tex[b"$basetexture"] = r.encode()
+    rt.execute(STRICT_GLOBALS)
+    rt.execute(texture_stream.runtime_path(root, slug).read_bytes())
+    g.ENTS = rt.table(rt.eval(b"setmetatable({ model = 'models/e46.mdl', valid = true }, ENTM)"))
+    think = g.HOOKS[b"Think/gmot_stream"]
+    for _ in range(800):
+        think()
+        if all(e.state == 3 for e in g.GMOT.Entries.values()):
+            break
+    assert all(e.state == 3 for e in g.GMOT.Entries.values())
+    assert g.GMOT.Stats.failed == 0
+    gma = {}
+    for path in g.MOUNTED.values():
+        gma.update(_gma_files(bytes(g.WRITTEN[path[5:]])))
+    ids = {bytes(e.ref).decode(): e.i for e in g.GMOT.Entries.values()}
+    # Verify decoded livery VTF in GMA has high PSNR vs original livery!
+    vtf_liv = read_vtf(gma[f"materials/gmot/{slug}/{ids['models/pack/e46/skin_livery']}.vtf"])
+    assert codec.psnr(decode_level(vtf_liv, 0)[..., :3], livery[..., :3]) >= 29.0
+    # Verify decoded base and dup produce identical VTF bytes!
+    assert (gma[f"materials/gmot/{slug}/{ids['models/pack/e46/skin_base']}.vtf"]
+            == gma[f"materials/gmot/{slug}/{ids['models/pack/e46/skin_dup']}.vtf"])
+
+
+def test_v3_sparse_reticle_keeps_color_alpha_and_clean_format_skip(tmp_path):
+    """Sparse colored reticles (e.g. ARC9 red chevron/dot on transparent black) are never stripped to
+    grayscale or blurred by 4:2:0, keep sharp foreground alpha/RGB, and unsupported VTF formats
+    (RGBA16161616F=24, ARGB8888=11) return a clean 'format' skip without ValueError."""
+    from texture_stream import choose_v3, codec_v3
+
+    h, w = 512, 512
+    ret = np.zeros((h, w, 4), dtype=np.float64)
+    # 2px vivid red crosshair + center dot (<1.5% foreground area)
+    ret[255:257, 200:312, :3] = [255.0, 20.0, 20.0]
+    ret[200:312, 255:257, :3] = [255.0, 20.0, 20.0]
+    ret[253:259, 253:259, :3] = [255.0, 30.0, 30.0]
+    ret[255:257, 200:312, 3] = 255.0
+    ret[200:312, 255:257, 3] = 255.0
+    ret[253:259, 253:259, 3] = 255.0
+    raw = make_raw_vtf(ret, 12)
+    v = read_vtf(raw)
+    rgba = decode_level(v, 0).astype(np.float64)
+
+    mode, sub_c = choose_v3.detect_mode_v3(rgba, {"w": 1.0, "roles": {"base"}}, path_hint="reticle_chevron.vtf")
+    assert mode == codec_v3.MODE_YCBCR and sub_c is False
+
+    c = choose_v3.choose_v3(v, rgba, {"w": 1.0, "roles": {"base"}}, 34.0, path_hint="reticle_chevron.vtf")
+    assert c["mode"] == codec_v3.MODE_YCBCR and c["sub_c"] is False and c["alpha"] is True
+    blob, _rec = codec_v3.encode_v3(
+        v, rgba, mode=c["mode"], sub_c=c["sub_c"], keep_alpha=c["alpha"],
+        step=c["step"], chroma_step=c["chroma_step"], alpha_step=c["alpha_step"],
+    )
+    rt = _lua()
+    rt.execute((ROOT / "texture_stream" / "decoder.lua").read_bytes())
+    out_vtf = rt.globals().GMOT.Decode(blob, False)
+    dec = decode_level(read_vtf(bytes(out_vtf[0] if isinstance(out_vtf, tuple) else out_vtf)), 0).astype(np.float64)
+    fg = ret[..., 3] > 0
+    assert codec.psnr(dec[fg, :3], rgba[fg, :3]) >= 28.0
+    assert codec.psnr(dec[fg, 3], rgba[fg, 3]) >= 28.0
+
+    # Clean 'format' skip for RGBA16161616F (24) and ARGB8888 (11)
+    tpl = read_vtf(make_dxt_vtf(smooth_image(64, 64), 13))
+    for fmt, bpp in ((11, 4), (24, 8)):
+        p = tmp_path / f"fmt_{fmt}.vtf"
+        p.write_bytes(write_vtf(tpl, fmt, 64, 64, [bytes(64 * 64 * bpp)], flags=0x300))
+        rv = read_vtf(p)
+        assert rv.fmt == fmt
+        res = texture_stream._encode_one(str(p), None, 34.0, True, str(tmp_path / f"tmp_{fmt}"))
+        assert res["keep"] == "format"
+
+
+def test_gmop_solid_pack_locality_separates_dirs_classes_and_models(tmp_path, monkeypatch):
+    """GMOP solid packs isolate distinct car/weapon folders, separate model vs effect classes, and
+    keep single-model textures contiguous inside flat shared folders."""
+    root = tmp_path / "multi_car"
+    groups = {
+        "models/car_a.mdl": [f"models/pack/car_a/t{k}" for k in range(4)],
+        "models/car_b.mdl": [f"models/pack/car_b/t{k}" for k in range(4)],
+        "models/lot_c.mdl": [f"models/pack/lot/c_part{k}" for k in range(4)],
+        "models/lot_d.mdl": [f"models/pack/lot/d_part{k}" for k in range(4)],
+    }
+    fx_refs = [f"effects/fx_{k}" for k in range(4)]
+    seed = 200
+    for rlist in list(groups.values()) + [fx_refs]:
+        for r in rlist:
+            p = root / "materials" / f"{r}.vtf"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(make_dxt_vtf(smooth_image(128, 128, seed=seed), 13))
+            shader = "Sprite" if r.startswith("effects/") else "VertexLitGeneric"
+            p.with_suffix(".vmt").write_text(f'"{shader}" {{ "$basetexture" "{r}" }}')
+            seed += 1
+    (root / "models").mkdir()
+    for mdl in groups:
+        (root / mdl).write_bytes(b"IDST")
+    monkeypatch.setattr(texture_stream, "_model_textures",
+                        lambda mdl, res: set(groups.get(mdl.relative_to(root).as_posix().lower(), [])))
+
+    s = texture_stream.convert(root, jobs=1, siblings=[], solid_min_group=4, enable_delta=False)
+    slug = s["slug"]
+    assert s["solid_packs"] >= 4
+    _rt, g = _boot_runtime(root, slug, [])
+    entries = {bytes(e.ref).decode(): e for e in g.GMOT.Entries.values()}
+    car_a_packs = {bytes(entries[r].blob).decode() for r in groups["models/car_a.mdl"]}
+    car_b_packs = {bytes(entries[r].blob).decode() for r in groups["models/car_b.mdl"]}
+    fx_packs = {bytes(entries[r].blob).decode() for r in fx_refs}
+    assert len(car_a_packs) == 1 and len(car_b_packs) == 1
+    assert car_a_packs.isdisjoint(car_b_packs)
+    assert fx_packs.isdisjoint(car_a_packs | car_b_packs)
+    # Inside flat shared folder models/pack/lot/, lot_c and lot_d slice offsets do not interleave
+    c_offs = sorted(int(entries[r].slice[1]) for r in groups["models/lot_c.mdl"])
+    d_offs = sorted(int(entries[r].slice[1]) for r in groups["models/lot_d.mdl"])
+    assert max(c_offs) < min(d_offs) or max(d_offs) < min(c_offs)
+
+
+def _setup_phase_b_addon(tmp_path: Path, monkeypatch, models: dict[str, tuple[str, int]], seed0: int = 300):
+    """Build a small multi-model addon mapping mdl -> (tex_ref, side) and convert it."""
+    root = tmp_path / "phase_b_addon"
+    for idx, (mdl, (ref, side)) in enumerate(models.items()):
+        vtf_p = root / "materials" / f"{ref}.vtf"
+        vtf_p.parent.mkdir(parents=True, exist_ok=True)
+        vtf_p.write_bytes(make_dxt_vtf(smooth_image(side, side, seed=seed0 + idx), 13))
+        vtf_p.with_suffix(".vmt").write_text(f'"VertexLitGeneric" {{ "$basetexture" "{ref}" }}')
+        mdl_p = root / mdl
+        mdl_p.parent.mkdir(parents=True, exist_ok=True)
+        mdl_p.write_bytes(b"IDST")
+    monkeypatch.setattr(texture_stream, "_model_textures",
+                        lambda mdl, res: {models[mdl.relative_to(root).as_posix().lower()][0]})
+    s = texture_stream.convert(root, jobs=1, siblings=[], solid_min_group=99, enable_delta=False)
+    return root, s["slug"]
+
+
+def _boot_runtime(root: Path, slug: str, refs: list[str], written=None, before_strict=None):
+    """Boot runtime.lua in LuaJIT under STRICT_GLOBALS with optional cached GMA data."""
+    rt = _lua()
+    g = rt.globals()
+    rt.execute(GMOD_STUBS)
+    files = rt.table()
+    for p in (root / "data_static").rglob("*.dat"):
+        files[p.relative_to(root).as_posix().encode()] = p.read_bytes()
+    g.FILES = files
+    g.ENTS = rt.table()
+    g.util.JSONToTable = lambda st: _to_lua(rt, json.loads(bytes(st).decode()))
+    g.util.TableToJSON = lambda t: json.dumps(_from_lua(t)).encode()
+    g.GMA_NAMES = lambda data: rt.table_from([n.encode() for n in _gma_files(bytes(data))])
+    for k, v in (written or {}).items():
+        g.WRITTEN[k] = v
+    for r in refs:
+        g.Material(r.encode()).tex[b"$basetexture"] = r.encode()
+    if before_strict:
+        rt.execute(before_strict)
+    rt.execute(STRICT_GLOBALS)
+    rt.execute(texture_stream.runtime_path(root, slug).read_bytes())
+    return rt, g
+
+
+def test_lua_runtime_on_entity_created_prewarm_and_deferred_model(tmp_path, monkeypatch):
+    """OnEntityCreated jumps newly spawned models to the front of the queue ahead of existing queued
+    models, and entities with empty GetModel() on tick 0 retry cleanly on the next Think without timer.Simple."""
+    models = {
+        "models/car_old.mdl": ("models/cars/old", 256),
+        "models/car_new.mdl": ("models/cars/new", 256),
+        "models/car_defer.mdl": ("models/cars/defer", 256),
+    }
+    root, slug = _setup_phase_b_addon(tmp_path, monkeypatch, models, seed0=310)
+    rt, g = _boot_runtime(root, slug, [v[0] for v in models.values()])
+    assert g.GMOT.CORE == 5 == texture_stream.CORE_VERSION
+
+    # Queue car_old normally, then spawn car_new via OnEntityCreated -> car_new jumps to front
+    g.GMOT.Want(b"models/car_old.mdl")
+    car_new = rt.eval(b"setmetatable({ model = 'models/car_new.mdl', valid = true, pos = Vector(100, 0, 0) }, ENTM)")
+    g.HOOKS[b"OnEntityCreated/gmot_stream"](car_new)
+    assert g.GMOT.Stats.prewarmed >= 1
+
+    # Also spawn an entity whose model is empty on tick 0 (network baseline arrives next tick)
+    car_defer = rt.eval(b"setmetatable({ model = '', valid = true, pos = Vector(100, 0, 0) }, ENTM)")
+    g.HOOKS[b"OnEntityCreated/gmot_stream"](car_defer)
+    assert len(g.TIMERS) == 0  # must NOT allocate timer.Simple(0) and shift g.TIMERS[1]!
+
+    car_defer.model = b"models/car_defer.mdl"
+    think = g.HOOKS[b"Think/gmot_stream"]
+    for _ in range(300):
+        think()
+        if all(e.state == 3 for e in g.GMOT.Entries.values()):
+            break
+    assert all(e.state == 3 for e in g.GMOT.Entries.values())
+    assert g.GMOT.Stats.failed == 0
+
+    log_lines = [bytes(x).decode() for x in g.LOG.values()]
+    idx_new = next(i for i, l in enumerate(log_lines) if l.startswith("models/cars/new "))
+    idx_old = next(i for i, l in enumerate(log_lines) if l.startswith("models/cars/old "))
+    assert idx_new < idx_old
+
+
+def test_lua_runtime_weapon_switch_and_init_post_entity_prewarm(tmp_path, monkeypatch):
+    """PlayerSwitchWeapon pre-warms the equipped weapon's viewmodel at top (held) priority, and
+    InitPostEntity proactively pre-warms carried weapons so warm sessions apply them before Think."""
+    models = {
+        "models/weapons/v_arc9_rifle.mdl": ("models/weapons/rifle_tex", 256),
+        "models/weapons/v_m9k_pistol.mdl": ("models/weapons/pistol_tex", 256),
+        "models/prop_bg.mdl": ("models/props/bg_tex", 256),
+    }
+    root, slug = _setup_phase_b_addon(tmp_path, monkeypatch, models, seed0=330)
+    ply_stub1 = rb"""
+    RIFLE = setmetatable({ model = "models/weapons/w_rifle.mdl", ViewModel = "models/weapons/v_arc9_rifle.mdl", valid = true }, ENTM)
+    PISTOL = setmetatable({ model = "models/weapons/w_pistol.mdl", ViewModel = "models/weapons/v_m9k_pistol.mdl", valid = true }, ENTM)
+    VM = setmetatable({ model = "models/weapons/v_m9k_pistol.mdl", valid = true }, ENTM)
+    PLY = {
+        valid = true,
+        GetFOV = function() return 75 end,
+        GetActiveWeapon = function() return PISTOL end,
+        GetViewModel = function() return VM end,
+        GetHands = function() return nil end,
+        GetWeapons = function() return { PISTOL } end,
+    }
+    function LocalPlayer() return nil end
+    """
+    rt1, g1 = _boot_runtime(root, slug, [v[0] for v in models.values()], before_strict=ply_stub1)
+    rt1.execute(b"function LocalPlayer() return PLY end")
+    g1.GMOT.Want(b"models/prop_bg.mdl")
+    g1.HOOKS[b"PlayerSwitchWeapon/gmot_stream"](g1.PLY, g1.PISTOL, g1.RIFLE)
+    think1 = g1.HOOKS[b"Think/gmot_stream"]
+    for _ in range(300):
+        think1()
+        if all(e.state == 3 for e in g1.GMOT.Entries.values()):
+            break
+    assert all(e.state == 3 for e in g1.GMOT.Entries.values())
+    entries1 = {bytes(e.ref).decode(): e for e in g1.GMOT.Entries.values()}
+    assert entries1["models/weapons/rifle_tex"].held is True
+    log1 = [bytes(x).decode() for x in g1.LOG.values()]
+    assert (next(i for i, l in enumerate(log1) if l.startswith("models/weapons/rifle_tex "))
+            < next(i for i, l in enumerate(log1) if l.startswith("models/props/bg_tex ")))
+
+    # Warm session 2: InitPostEntity pre-warms & applies both active and carried weapons before a single Think!
+    written = {bytes(k): bytes(v) for k, v in g1.WRITTEN.items()}
+    ply_stub2 = rb"""
+    RIFLE = setmetatable({ model = "models/weapons/w_rifle.mdl", ViewModel = "models/weapons/v_arc9_rifle.mdl", valid = true }, ENTM)
+    PISTOL = setmetatable({ model = "models/weapons/w_pistol.mdl", ViewModel = "models/weapons/v_m9k_pistol.mdl", valid = true }, ENTM)
+    VM = setmetatable({ model = "models/weapons/v_arc9_rifle.mdl", valid = true }, ENTM)
+    PLY = {
+        valid = true,
+        GetFOV = function() return 75 end,
+        GetActiveWeapon = function() return RIFLE end,
+        GetViewModel = function() return VM end,
+        GetHands = function() return nil end,
+        GetWeapons = function() return { RIFLE, PISTOL } end,
+    }
+    function LocalPlayer() return nil end
+    """
+    rt2, g2 = _boot_runtime(root, slug, [v[0] for v in models.values()], written=written, before_strict=ply_stub2)
+    rt2.execute(b"function LocalPlayer() return PLY end")
+    g2.HOOKS[b"InitPostEntity/gmot_stream"]()
+    ids2 = {bytes(e.ref).decode(): e.i for e in g2.GMOT.Entries.values()}
+    assert g2.MATS[b"models/weapons/rifle_tex"].tex[b"$basetexture"] == f"gmot/{slug}/{ids2['models/weapons/rifle_tex']}".encode()
+    assert g2.MATS[b"models/weapons/pistol_tex"].tex[b"$basetexture"] == f"gmot/{slug}/{ids2['models/weapons/pistol_tex']}".encode()
+    assert g2.GMOT.Stats.decoded == 0 and g2.GMOT.Stats.reused >= 2
+
+
+def test_lua_runtime_vram_tier_demotion_and_zero_decode_repromotion(tmp_path, monkeypatch):
+    """When resident full-res VRAM exceeds gmot_vram_mb, long-unseen far >=1024px textures demote to
+    their mounted 512px preview while nearby/held textures stay full-res; returning close re-promotes
+    instantly with 0 decodes. Setting gmot_vram_mb=0 disables demotion."""
+    models = {
+        "models/car_far.mdl": ("models/vram/car_far", 1024),
+        "models/car_near.mdl": ("models/vram/car_near", 1024),
+        "models/weapons/v_held.mdl": ("models/vram/v_held", 1024),
+    }
+    root, slug = _setup_phase_b_addon(tmp_path, monkeypatch, models, seed0=360)
+    ply_stub = rb"""
+    CLK = 100.0
+    function SysTime() return CLK end
+    HELD_W = setmetatable({ model = "models/weapons/v_held.mdl", valid = true }, ENTM)
+    PLY = {
+        valid = true,
+        GetFOV = function() return 75 end,
+        GetActiveWeapon = function() return HELD_W end,
+        GetViewModel = function() return HELD_W end,
+        GetHands = function() return nil end,
+        GetWeapons = function() return { HELD_W } end,
+    }
+    function LocalPlayer() return PLY end
+    """
+    rt, g = _boot_runtime(root, slug, [v[0] for v in models.values()], before_strict=ply_stub)
+    g.CONVARS[b"gmot_vram_mb"] = 1  # 1 MiB budget (3x 1024px DXT1 full VTFs = ~2.1 MiB > 1 MiB)
+    car_far = rt.eval(b"setmetatable({ model = 'models/car_far.mdl', valid = true, pos = Vector(100, 0, 0) }, ENTM)")
+    car_near = rt.eval(b"setmetatable({ model = 'models/car_near.mdl', valid = true, pos = Vector(100, 0, 0) }, ENTM)")
+    g.ENTS = rt.table(car_far, car_near)
+    think = g.HOOKS[b"Think/gmot_stream"]
+    for _ in range(400):
+        think()
+        if all(e.state == 3 for e in g.GMOT.Entries.values()):
+            break
+    entries = {bytes(e.ref).decode(): e for e in g.GMOT.Entries.values()}
+    assert all(e.state == 3 for e in entries.values())
+    vram_full = g.GMOT.VRAM.bytes
+    assert vram_full > 1048576
+
+    # Move car_far far away; advance clock past idle_s (15s) -> car_far demotes to _p, near & held stay full!
+    car_far.pos = rt.eval(b"Vector(9000, 0, 0)")
+    for _ in range(5):
+        g.CLK = g.CLK + 5.0
+        think()
+    ids = {bytes(e.ref).decode(): e.i for e in g.GMOT.Entries.values()}
+    far_name = f"gmot/{slug}/{ids['models/vram/car_far']}".encode()
+    near_name = f"gmot/{slug}/{ids['models/vram/car_near']}".encode()
+    held_name = f"gmot/{slug}/{ids['models/vram/v_held']}".encode()
+    assert entries["models/vram/car_far"].state == 2
+    assert g.MATS[b"models/vram/car_far"].tex[b"$basetexture"] == far_name + b"_p"
+    assert entries["models/vram/car_near"].state == 3
+    assert g.MATS[b"models/vram/car_near"].tex[b"$basetexture"] == near_name
+    assert entries["models/vram/v_held"].state == 3
+    assert g.MATS[b"models/vram/v_held"].tex[b"$basetexture"] == held_name
+    assert g.GMOT.Stats.demoted == 1
+    assert g.GMOT.VRAM.bytes < vram_full - 400_000
+
+    # Move car_far back close -> instant zero-decode re-promotion!
+    decodes_before = g.GMOT.Stats.decoded
+    car_far.pos = rt.eval(b"Vector(100, 0, 0)")
+    for _ in range(10):
+        g.CLK = g.CLK + 0.1
+        think()
+        if entries["models/vram/car_far"].state == 3:
+            break
+    assert entries["models/vram/car_far"].state == 3
+    assert g.MATS[b"models/vram/car_far"].tex[b"$basetexture"] == far_name
+    assert g.GMOT.Stats.repromoted == 1
+    assert g.GMOT.Stats.decoded == decodes_before  # ZERO decodes on re-promotion!
+
+    # Disabling gmot_vram_mb (0) prevents demotion completely
+    g.CONVARS[b"gmot_vram_mb"] = 0
+    car_far.pos = rt.eval(b"Vector(9000, 0, 0)")
+    for _ in range(5):
+        g.CLK = g.CLK + 10.0
+        think()
+    assert entries["models/vram/car_far"].state == 3 and g.GMOT.Stats.demoted == 1
+    # gmot_status command runs cleanly under STRICT_GLOBALS
+    g.CMDS[b"gmot_status"]()
+
+
+def test_runtime_lua_stays_under_64kb_addcsluafile_limit_with_external_manifest(tmp_path):
+    """GMod dedicated server AddCSLuaFile refuses any .lua >64 KiB LZMA. Externalizing the manifest to
+    data_static/gmot/<slug>_manifest<ext> keeps !gmot_<slug>.lua at ~31 KiB LZMA even for giant 1,500-texture
+    mega-packs (like simfphys_merged), and loads both LZMA and raw JSON manifests cleanly in LuaJIT."""
+    import lzma
+
+    slug = "megapack1234"
+    # Build a giant manifest larger than simfphys_merged (1,500 textures, 500 models -> >600 KB raw JSON)
+    mega_manifest = {
+        "slug": slug,
+        "tex": [
+            [f"data_static/gmot/{slug}/p{i // 8}.dat", f"models/mega/vehicle_{i // 10}/part_{i}",
+             1024, [f"models/mega/vehicle_{i // 10}/part_{i}", "$basetexture"], 0]
+            for i in range(1, 1501)
+        ],
+        "models": {
+            f"models/mega/vehicle_{m:03d}.mdl": [m * 3 + 1, m * 3 + 2, m * 3 + 3]
+            for m in range(500)
+        },
+        "slices": {str(i): [i * 4096, 4096] for i in range(1, 1501)},
+    }
+    payload = json.dumps(mega_manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    assert len(payload) > 250_000  # huge manifest that used to blow past 64 KiB LZMA when inlined!
+    man_rel = f"data_static/gmot/{slug}_manifest.dat"
+
+    lua_src = texture_stream.compose_runtime(manifest_path=man_rel).encode("utf-8")
+    lua_lzma = lzma.compress(lua_src, format=lzma.FORMAT_ALONE)
+    assert len(lua_lzma) < 40 * 1024, f"!gmot lua LZMA {len(lua_lzma)} bytes too close to 64 KiB AddCSLuaFile limit!"
+
+    # Test loading BOTH LZMA-compressed AND raw JSON external manifests in LuaJIT under STRICT_GLOBALS
+    for label, blob in (("lzma", codec.lzma_chunk(payload)), ("raw_json", payload)):
+        rt = _lua()
+        g = rt.globals()
+        rt.execute(GMOD_STUBS)
+        g.FILES = rt.table_from({man_rel.encode(): blob})
+        g.ENTS = rt.table()
+        g.util.JSONToTable = lambda st: _to_lua(rt, json.loads(bytes(st).decode()))
+        rt.execute(STRICT_GLOBALS)
+        rt.execute(lua_src)
+        assert g.GMOT.CORE == texture_stream.CORE_VERSION, label
+        assert len(g.GMOT.Entries) == 1500, label
+
+    # Also verify legacy inline compose_runtime(manifest) remains backward-compatible
+    small_man = {"slug": "inline123456", "tex": [["data_static/gmot/inline123456/1.dat", "models/x/a", 256, [], 0]], "models": {}}
+    inline_src = texture_stream.compose_runtime(small_man).encode("utf-8")
+    rt2 = _lua()
+    g2 = rt2.globals()
+    rt2.execute(GMOD_STUBS)
+    g2.FILES = rt2.table()
+    g2.ENTS = rt2.table()
+    g2.util.JSONToTable = lambda st: _to_lua(rt2, json.loads(bytes(st).decode()))
+    rt2.execute(STRICT_GLOBALS)
+    rt2.execute(inline_src)
+    assert len(g2.GMOT.Entries) == 1
+
+
+

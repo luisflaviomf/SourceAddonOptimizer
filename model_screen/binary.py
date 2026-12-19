@@ -243,7 +243,7 @@ def flatten_lods(mdl: Path) -> bool:
         return False
     n_all = lodv[0]
     V = np.frombuffer(vvd, np.uint8, n_all * VVD_V, vstart).reshape(n_all, VVD_V)
-    T = np.frombuffer(vvd, np.uint8, n_all * 16, tstart).reshape(n_all, 16) if tstart else None
+    T = np.frombuffer(vvd, np.uint8, n_all * 16, tstart).reshape(n_all, 16) if (tstart and tstart + n_all * 16 <= len(vvd)) else None
     if nfix:
         parts = []
         for i in range(nfix):
@@ -257,8 +257,21 @@ def flatten_lods(mdl: Path) -> bool:
     header = bytearray(vvd[:64])
     struct.pack_into("<i", header, 12, 1)
     struct.pack_into("<8i", header, 16, *([n0] * 8))
-    struct.pack_into("<4i", header, 48, 0, 64, 64, (64 + n0 * VVD_V) if T is not None else 0)
-    new_vvd = bytes(header) + V[order].tobytes() + (T[order].tobytes() if T is not None else b"")
+    if n0 > 0:
+        tstart_new = 64 + n0 * VVD_V
+        if T is not None:
+            t_bytes = T[order].tobytes()
+        else:
+            # Dec-2026 GMod datacache.dll rejects tangentDataStart == 0 when numLODVertexes[0] > 0.
+            t_arr = np.zeros((n0, 4), np.float32)
+            t_arr[:, 0] = 1.0
+            t_arr[:, 3] = 1.0
+            t_bytes = t_arr.tobytes()
+    else:
+        tstart_new = 0
+        t_bytes = b""
+    struct.pack_into("<4i", header, 48, 0, 64, 64, tstart_new)
+    new_vvd = bytes(header) + V[order].tobytes() + t_bytes
     tree = parse_vtx(vtx_raw)
     for models in tree.bodyparts:
         for m, lods in enumerate(models):
@@ -300,8 +313,10 @@ def mesh_arrays(mdl: Path):
 
 def rewrite_model_bytes(mdl: Path, new_tris: dict, drop_tangents: bool = False):
     """new_tris[(b,m,k)] = (T,3) mesh-local ORIGINAL vertex ids to keep (missing key = unchanged).
-    Returns (mdl bytes, vvd bytes, dx90.vtx bytes, stats). drop_tangents removes the VVD tangent
-    block (the engine then derives tangents itself: 25% smaller VVD, slightly flatter normal maps)."""
+    Returns (mdl bytes, vvd bytes, dx90.vtx bytes, stats). Dec-2026 Steam GMod datacache.dll rejects
+    VVD files with tangentDataStart == 0 when numLODVertexes[0] > 0, so valid Vector4D tangents are
+    always preserved (or synthesized when absent) whenever vertices are emitted; drop_tangents is
+    retained only for backward API compatibility."""
     raw_mdl = bytearray(mdl.read_bytes())
     vvd_raw = mdl.with_suffix(".vvd").read_bytes()
     vtx_path = Path(str(mdl.with_suffix("")) + ".dx90.vtx")
@@ -314,7 +329,7 @@ def rewrite_model_bytes(mdl: Path, new_tris: dict, drop_tangents: bool = False):
         raise ValueError("VVD with fixups/LODs not supported")
     nverts = lodv[0]
     V = np.frombuffer(vvd_raw, np.uint8, nverts * VVD_V, vstart).reshape(nverts, VVD_V)
-    Tg = np.frombuffer(vvd_raw, np.uint8, nverts * 16, tstart).reshape(nverts, 16) if tstart else None
+    Tg = np.frombuffer(vvd_raw, np.uint8, nverts * 16, tstart).reshape(nverts, 16) if (tstart and tstart + nverts * 16 <= len(vvd_raw)) else None
 
     new_V, new_T = [], []
     cursor = 0
@@ -371,10 +386,21 @@ def rewrite_model_bytes(mdl: Path, new_tris: dict, drop_tangents: bool = False):
     hdr = bytearray(vvd_raw[:vstart])
     new_lodv = [cursor if c == nverts else c for c in lodv]
     struct.pack_into("<8i", hdr, 16, *new_lodv)
-    keep_t = Tg is not None and not drop_tangents
-    tstart_new = vstart + Vn.size if keep_t else 0
+    if cursor > 0:
+        tstart_new = vstart + Vn.size
+        if Tg is not None and new_T:
+            t_bytes = np.concatenate(new_T).tobytes()
+        else:
+            # Dec-2026 GMod datacache.dll rejects tangentDataStart == 0 when numLODVertexes[0] > 0.
+            t_arr = np.zeros((cursor, 4), np.float32)
+            t_arr[:, 0] = 1.0
+            t_arr[:, 3] = 1.0
+            t_bytes = t_arr.tobytes()
+    else:
+        tstart_new = 0
+        t_bytes = b""
     struct.pack_into("<4i", hdr, 48, 0, fixstart, vstart, tstart_new)
-    vvd_new = bytes(hdr) + Vn.tobytes() + (np.concatenate(new_T).tobytes() if keep_t and new_T else b"")
+    vvd_new = bytes(hdr) + Vn.tobytes() + t_bytes
     return bytes(raw_mdl), vvd_new, write_vtx(vtx), {"vertices_before": total_before, "vertices_after": total_after}
 
 

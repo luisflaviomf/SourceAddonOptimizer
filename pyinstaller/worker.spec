@@ -44,6 +44,12 @@ a = Analysis(
         (str(repo_root / "tools" / "native" / "gmo_native.dll"), "."),
         # Lossless PNG recompression (worker command pnglossless): oxipng 10.2.0, MIT
         (str(repo_root / "tools" / "oxipng" / "oxipng.exe"), "."),
+        # Audio stream (GMOA v2.1 C++17 native engine, MSVC /MT): loaded by audio_stream.codec
+        (str(repo_root / "tools" / "audio" / "gmoa_native.dll"), "tools/audio"),
+        # Models stream (GMOS v9 C++17 native engine, MSVC /MT): loaded by model_stream._native
+        (str(repo_root / "tools" / "models" / "gmos_v9_native.dll"), "tools/models"),
+        # Textures stream (GMOT v3 C++17 AVX2+SSE2 native engine, MSVC /MT): loaded by texture_stream.native_v3
+        (str(repo_root / "tools" / "textures" / "gmot_v3_native.dll"), "tools/textures"),
     ],
     datas=[
         (str(repo_root / "build_optimized_addon.py"), "."),
@@ -75,6 +81,10 @@ a = Analysis(
         # Texturas "Stream": Lua decoder + runtime written into optimized addons
         (str(repo_root / "texture_stream" / "decoder.lua"), "texture_stream"),
         (str(repo_root / "texture_stream" / "runtime.lua"), "texture_stream"),
+        # Audio "Stream" (GMOA v2.1): Lua decoder, client runtime + server shim written into optimized addons
+        (str(repo_root / "audio_stream" / "decoder.lua"), "audio_stream"),
+        (str(repo_root / "audio_stream" / "runtime.lua"), "audio_stream"),
+        (str(repo_root / "audio_stream" / "server_shim.lua"), "audio_stream"),
     ] + exact_datas,
     hiddenimports=collect_submodules("maximum_optimizer") + collect_submodules("exact_distribution") + [
         # texlab screen-aware VTF engine: numpy-only core (lab modules with torch/numba stay out)
@@ -82,11 +92,15 @@ a = Analysis(
         "model_screen.uvtol", "model_screen.meshopt", "model_screen.remesh", "model_screen.mirror",
         "model_screen.gridsearch", "model_screen.runtime_materials", "vvd_engine_exact",
         "model_stream", "model_stream.encoder", "model_stream.coarse", "model_stream.geometry",
+        "model_stream._native",
         "texlab", "texlab.screen_compress", "texlab.npsolve", "texlab.bcnp", "texlab.vtf",
         "texlab.density", "texlab.materials", "texlab.source_model", "texlab.allocate", "texlab.plan",
         "texlab.native", "texlab.firstperson", "texlab.packing", "texlab.jobs", "texlab.size_bound",
         "texture_stream", "texture_stream.codec", "texture_stream.choose",
+        "texture_stream.codec_v3", "texture_stream.choose_v3", "texture_stream.native_v3",
+        "audio_stream", "audio_stream.cli", "audio_stream.codec",
         "png_lossless", "png_lossless.cli",
+        "vpk",
         "bsp_repack",
         "map_fps",
         "PIL.Image",

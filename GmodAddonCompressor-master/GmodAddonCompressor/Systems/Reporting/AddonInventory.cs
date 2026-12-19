@@ -17,7 +17,8 @@ namespace GmodAddonCompressor.Systems.Reporting
     /// <summary>
     /// File count and bytes of one addon folder grouped the way the "Otimizar" assistant shows them:
     /// Modelos (models/ and the Lua-drawn geometry streams in data_static/gmo/), Texturas (VTF/VMT,
-    /// images and the Lua-decoded texture streams in data_static/gmot/), Sons (WAV/MP3/OGG) and Outros.
+    /// images and the Lua-decoded texture streams in data_static/gmot/), Sons (WAV/MP3/OGG and
+    /// Lua-decoded audio streams in data_static/gmoa/) and Outros.
     /// </summary>
     internal sealed class AddonInventory
     {
@@ -46,6 +47,8 @@ namespace GmodAddonCompressor.Systems.Reporting
                 return AddonFileKind.Models;
             if (rel.StartsWith("data_static/gmot/", StringComparison.OrdinalIgnoreCase))
                 return AddonFileKind.Textures;
+            if (rel.StartsWith("data_static/gmoa/", StringComparison.OrdinalIgnoreCase))
+                return AddonFileKind.Sounds;
 
             switch (Path.GetExtension(rel).ToLowerInvariant())
             {

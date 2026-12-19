@@ -27,7 +27,18 @@ def make(src: Path, out_dir: Path) -> int:
             first = False
         else:
             tris[key] = np.zeros((0, 3), np.int64)
-    m, v, x, _ = rewrite_model_bytes(src, tris, drop_tangents=True)
+    m, v, x, _ = rewrite_model_bytes(src, tris, drop_tangents=False)
+    # Collapse all 3 probe vertices to a zero-area point (0, 0, 0) while preserving probe_v1.mdl's
+    # non-degenerate bounding box and valid unit normals/tangents: CStudioRender::DrawModel still runs
+    # R_StudioSetupLighting at probe:GetPos(), while DX9 hardware discards 0-area triangles with 0 pixels
+    # rasterized (prevents any color/depth/stencil leak on viewmodels like ARC9 AWP!).
+    v = bytearray(v)
+    nv_p = struct.unpack_from("<i", v, 16)[0]
+    vs_p, ts_p = struct.unpack_from("<ii", v, 56)
+    for i in range(nv_p):
+        struct.pack_into("<8f", v, vs_p + i * 48 + 16, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        struct.pack_into("<4f", v, ts_p + i * 16, 1.0, 0.0, 0.0, 1.0)
+    v = bytes(v)
     m = bytearray(m)
     struct.pack_into("<i", m, 152, struct.unpack_from("<i", m, 152)[0] & ~CLEAR_FLAGS)
     nm = INTERNAL.encode()

@@ -159,10 +159,182 @@ def _move(staged: Path, dest: Path) -> None:
             tmp.unlink()
 
 
+def _guarded_metrics(orig_rgba: np.ndarray, cand_rgba: np.ndarray) -> tuple[float, float, float]:
+    """Compute (premult_rgb_psnr, alpha_psnr, premult_rgb_ssim) between two uint8 RGBA arrays.
+    On sparse transparent images (reticles, scopes, HUD icons with >50% transparent area), also
+    evaluates visible-region PSNR so empty background pixels cannot mask degraded artwork/alpha."""
+    a = orig_rgba.astype(np.float64)
+    b = cand_rgba.astype(np.float64)
+    a_ref = a[..., 3:4] / 255.0
+    a_q = b[..., 3:4] / 255.0
+    vis_a = a[..., :3] * a_ref
+    vis_b = b[..., :3] * a_q
+    from texture_stream.codec_v3 import ssim_psnr_rgb
+    p_vis, s_vis = ssim_psnr_rgb(vis_a, vis_b)
+    mse_a = float(np.mean((a[..., 3] - b[..., 3]) ** 2))
+    p_a = 99.0 if mse_a <= 1e-12 else 10.0 * float(np.log10((255.0 * 255.0) / mse_a))
+    vis_mask = (orig_rgba[..., 3] > 0) | (cand_rgba[..., 3] > 0)
+    vis_cnt = int(np.count_nonzero(vis_mask))
+    if 0 < vis_cnt < int(vis_mask.size * 0.50):
+        mse_vr = float(np.mean((vis_a[vis_mask] - vis_b[vis_mask]) ** 2))
+        mse_va = float(np.mean((a[vis_mask, 3] - b[vis_mask, 3]) ** 2))
+        p_vr = 99.0 if mse_vr <= 1e-12 else 10.0 * float(np.log10((255.0 * 255.0) / mse_vr))
+        p_va = 99.0 if mse_va <= 1e-12 else 10.0 * float(np.log10((255.0 * 255.0) / mse_va))
+        p_vis = min(p_vis, p_vr)
+        p_a = min(p_a, p_va)
+    return p_vis, p_a, s_vis
+
+
+def _uniform_rgb_or_none(pixels_rgb: np.ndarray) -> list[int] | None:
+    """If pixels share a nearly uniform RGB color (e.g. bilinear mip-bleed padding on alpha==0), return it."""
+    if len(pixels_rgb) == 0:
+        return None
+    sample = pixels_rgb[::max(1, len(pixels_rgb) // 4096)]
+    med = np.median(sample, axis=0).round().astype(np.int16)
+    if int(np.max(np.abs(pixels_rgb.astype(np.int16) - med))) <= 4:
+        return [int(med[0]), int(med[1]), int(med[2])]
+    return None
+
+
+def _make_p256_candidate(src: Path, dst: Path) -> bool:
+    """Create a high-precision 256-colour palette PNG candidate:
+    - Opaque images: 256-colour MEDIANCUT on RGB (8-bit accuracy, ~41 dB / SSIM 0.997+);
+    - Binary-alpha images (alpha in {0, 255}): 255-colour MEDIANCUT on visible pixels + 1 transparent slot
+      (preserving uniform edge-bleed RGB on alpha==0 to prevent black fringing under bilinear filtering);
+    - Single/few-color semi-transparent PNGs (reticles, scopes, monochrome HUD icons): exact/high-precision
+      PLTE+tRNS palette dedicating up to 256 alpha levels per colour (99 dB alpha, zero dark halos!);
+    - Rich full-colour semi-transparent RGBA: preserve uniform transparent RGB (or zero noise) + FASTOCTREE 256."""
+    try:
+        with Image.open(src) as im:
+            arr = np.asarray(im.convert("RGBA")).copy()
+        alpha = arr[..., 3]
+        if bool((alpha == 255).all()):
+            q = Image.fromarray(arr[..., :3], "RGB").quantize(
+                colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE,
+            )
+            q.save(dst, optimize=True)
+            return True
+        if bool(((alpha == 0) | (alpha == 255)).all()):
+            vis = alpha == 255
+            if not vis.any():
+                arr[..., :3] = 0
+                Image.fromarray(arr, "RGBA").quantize(
+                    colors=2, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE,
+                ).save(dst, optimize=True)
+                return True
+            t_rgb = _uniform_rgb_or_none(arr[~vis, :3])
+            fill_rgb = arr[vis, :3][0]
+            rgb = arr[..., :3].copy()
+            rgb[~vis] = fill_rgb
+            q = Image.fromarray(rgb, "RGB").quantize(
+                colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE,
+            )
+            idx = np.asarray(q, dtype=np.uint8).copy()
+            idx[~vis] = 255
+            pal = list(q.getpalette() or [])
+            if len(pal) < 768:
+                pal.extend([0] * (768 - len(pal)))
+            pal[255 * 3:255 * 3 + 3] = t_rgb if t_rgb is not None else [0, 0, 0]
+            out_im = Image.fromarray(idx, "P")
+            out_im.putpalette(pal[:768])
+            out_im.save(dst, optimize=True, transparency=255)
+            return True
+
+        # Semi-transparent RGBA: check for single-colour or <=8-colour artwork (reticles, scopes, HUD icons)
+        vis = alpha > 0
+        if vis.any():
+            vis_rgb = arr[vis, :3]
+            uni = _uniform_rgb_or_none(vis_rgb)
+            if uni is not None:
+                # 1 colour + exact 256 alpha levels (slot 0 keeps uni RGB for zero bilinear black fringe!)
+                pal = uni * 256
+                trns = bytes(range(256))
+                out_im = Image.fromarray(alpha.astype(np.uint8), "P")
+                out_im.putpalette(pal)
+                out_im.save(dst, optimize=True, transparency=trns)
+                return True
+            packed = (vis_rgb[:, 0].astype(np.uint32)
+                      | (vis_rgb[:, 1].astype(np.uint32) << 8)
+                      | (vis_rgb[:, 2].astype(np.uint32) << 16))
+            uniq, counts = np.unique(packed, return_counts=True)
+            if 2 <= len(uniq) <= 8:
+                k = len(uniq)
+                # Slot 0 = transparent (preserve explicit uniform bleed RGB if present, else dominant visible colour)
+                t_rgb = _uniform_rgb_or_none(arr[~vis, :3]) if (~vis).any() else None
+                dom = int(uniq[int(np.argmax(counts))])
+                dom_rgb = t_rgb if t_rgb is not None else [dom & 255, (dom >> 8) & 255, (dom >> 16) & 255]
+                levels = 255 // k  # >= 31 non-zero alpha levels per colour
+                pal = list(dom_rgb)
+                trns = bytearray([0])
+                lut = {}
+                for ci, col in enumerate(uniq):
+                    col_i = int(col)
+                    rgb_c = [col_i & 255, (col_i >> 8) & 255, (col_i >> 16) & 255]
+                    base = 1 + ci * levels
+                    lut[col_i] = base
+                    for li in range(levels):
+                        a_val = int(round(1 + li * (254.0 / max(1, levels - 1)))) if levels > 1 else 255
+                        pal.extend(rgb_c)
+                        trns.append(a_val)
+                idx = np.zeros(alpha.shape, dtype=np.uint8)
+                v_idx = np.empty(int(np.count_nonzero(vis)), dtype=np.uint8)
+                v_a = alpha[vis].astype(np.float64)
+                a_step = np.clip(np.rint((v_a - 1.0) * (max(1, levels - 1) / 254.0)), 0, levels - 1).astype(np.uint8)
+                for col_i, base in lut.items():
+                    m = packed == col_i
+                    v_idx[m] = base + a_step[m]
+                idx[vis] = v_idx
+                out_im = Image.fromarray(idx, "P")
+                out_im.putpalette(pal)
+                out_im.save(dst, optimize=True, transparency=bytes(trns))
+                return True
+
+        t_mask = alpha == 0
+        if t_mask.any():
+            t_rgb = _uniform_rgb_or_none(arr[t_mask, :3])
+            arr[t_mask, :3] = t_rgb if t_rgb is not None else 0
+        q = Image.fromarray(arr, "RGBA").quantize(
+            colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE,
+        )
+        q.save(dst, optimize=True)
+        return True
+    except Exception:
+        return False
+
+
+def _check_guarded(item):
+    """Compare guarded P256 candidate against original and lossless baseline."""
+    q_staged, orig, best_size, min_psnr, min_alpha_psnr, min_ssim = item
+    try:
+        if not q_staged.is_file():
+            return None
+        q_size = q_staged.stat().st_size
+        q_out = describe(q_staged)
+        if q_out is None or q_size >= best_size or q_out.storage not in GAME_FORMATS:
+            return None
+        with Image.open(orig) as io, Image.open(q_staged) as iq:
+            if io.size != iq.size:
+                return None
+            orig_arr = np.asarray(io.convert("RGBA"))
+            cand_arr = np.asarray(iq.convert("RGBA"))
+        p_vis, p_a, s_vis = _guarded_metrics(orig_arr, cand_arr)
+        if p_vis >= min_psnr and p_a >= min_alpha_psnr and s_vis >= min_ssim:
+            return q_size, q_out, p_vis, p_a, s_vis
+        return None
+    except Exception:
+        return None
+
+
 def optimize_tree(root, oxipng=None, work=None, threads: int | None = None, keep_format: bool = False,
-                  files=None, log=print) -> dict:
+                  files=None, log=print, *, mode: str = "lossless",
+                  min_psnr: float = 35.0, min_alpha_psnr: float = 38.0, min_ssim: float = 0.980) -> dict:
     """Recompress the PNGs under root (all of them, or only `files`: paths relative to root or absolute).
+    mode='lossless' (default): strictly pixel-identical oxipng only.
+    mode='guarded_p256': opt-in 256-colour palette guarded by premultiplied RGB PSNR/SSIM and alpha PSNR
+    floors, falling back cleanly to lossless oxipng whenever the guard fails.
     Returns the report (also the JSON the CLI writes)."""
+    if mode not in ("lossless", "guarded_p256"):
+        raise ValueError(f"unknown PNG mode: {mode}")
     root = Path(root)
     t0 = time.time()
     oxipng = Path(oxipng) if oxipng else find_oxipng()
@@ -176,7 +348,8 @@ def optimize_tree(root, oxipng=None, work=None, threads: int | None = None, keep
     files = sorted({p for p in files if p.suffix.lower() == ".png" and p.is_file()},
                    key=lambda p: p.as_posix().lower())
     report = {"files": len(files), "changed": 0, "before": 0, "after": 0, "format_changed": 0,
-              "kept_format": 0, "skipped": {}, "failed": [], "seconds": 0.0}
+              "kept_format": 0, "guarded_quantized": 0, "mode": mode,
+              "skipped": {}, "failed": [], "seconds": 0.0}
 
     def skip(reason):
         report["skipped"][reason] = report["skipped"].get(reason, 0) + 1
@@ -223,13 +396,47 @@ def optimize_tree(root, oxipng=None, work=None, threads: int | None = None, keep
                 _run(oxipng, BASE_ARGS + KEEP_FORMAT_ARGS, redo, threads)
             # decode both files of every pair (Pillow releases the GIL), then replace one by one
             checks = list(pool.map(_check, [(s, p, size, info) for s, (p, size, info) in zip(staged, batch)]))
-            for s, (p, size, info), res in zip(staged, batch, checks):
+
+            # Opt-in quality-guarded P256 pass (only when mode == 'guarded_p256' and not keep_format)
+            q_checks = [None] * len(batch)
+            q_staged_list = [None] * len(batch)
+            if mode == "guarded_p256" and not keep_format and (3, 8, False) in GAME_FORMATS and (3, 8, True) in GAME_FORMATS:
+                q_files = []
+                q_items = []
+                for idx_b, (s, (p, size, info), res) in enumerate(zip(staged, batch, checks)):
+                    if isinstance(res, Exception):
+                        continue
+                    new_size, _out, same = res
+                    best_sz = new_size if same is True else size
+                    qs = stage / f"{start + idx_b:07d}_q.png"
+                    if _make_p256_candidate(p, qs):
+                        q_staged_list[idx_b] = qs
+                        q_files.append(qs)
+                        q_items.append((idx_b, qs, p, best_sz))
+                if q_files:
+                    _run(oxipng, BASE_ARGS, q_files, threads)
+                    g_res = list(pool.map(
+                        _check_guarded,
+                        [(qs, p, bsz, min_psnr, min_alpha_psnr, min_ssim) for _i, qs, p, bsz in q_items],
+                    ))
+                    for (idx_b, _qs, _p, _bsz), gr in zip(q_items, g_res):
+                        q_checks[idx_b] = gr
+
+            for s, qs, (p, size, info), res, gres in zip(staged, q_staged_list, batch, checks, q_checks):
                 rel = _rel(p, root)
                 try:
                     if isinstance(res, Exception):
                         raise res
                     new_size, out, same = res
-                    if same is None:
+                    if gres is not None:
+                        q_size, q_out, _pv, _pa, _sv = gres
+                        _move(qs, p)
+                        report["changed"] += 1
+                        report["guarded_quantized"] += 1
+                        report["after"] += q_size - size
+                        if q_out.storage != info.storage:
+                            report["format_changed"] += 1
+                    elif same is None:
                         skip("not smaller" if out is None or new_size >= size else "format not accepted")
                     elif not same:
                         report["failed"].append(rel)
@@ -246,6 +453,8 @@ def optimize_tree(root, oxipng=None, work=None, threads: int | None = None, keep
                 finally:
                     if s.exists():
                         s.unlink()
+                    if qs is not None and qs.exists():
+                        qs.unlink()
                 done += 1
             log(PROGRESS.format(i=done, n=len(todo), path=_rel(batch[-1][0], root)), flush=True)
     finally:

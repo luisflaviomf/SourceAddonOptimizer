@@ -328,27 +328,62 @@ Assert(GmodAddonCompressor.Systems.Reporting.AddonInventory.Classify("data_stati
        == GmodAddonCompressor.Systems.Reporting.AddonFileKind.Textures, "Texture stream blobs are not counted as textures.");
 Assert(GmodAddonCompressor.Systems.Reporting.AddonInventory.Classify("data_static/gmo/ab12.dat")
        == GmodAddonCompressor.Systems.Reporting.AddonFileKind.Models, "Model stream blobs are not counted as models.");
+Assert(GmodAddonCompressor.Systems.Reporting.AddonInventory.Classify("data_static/gmoa/ab12/1.dat")
+       == GmodAddonCompressor.Systems.Reporting.AddonFileKind.Sounds, "Audio stream blobs are not counted as sounds.");
 
-// PNG sem perda (worker pnglossless): every preset recompresses the PNG files with the same pixels and says so
-// on its textures line; Personalizado has its own switch, on by default.
-foreach (var preset in new[]
-{
-    GmodAddonCompressor.Systems.Optimizer.WizardProfile.Lossless,
-    GmodAddonCompressor.Systems.Optimizer.WizardProfile.Balanced,
-    GmodAddonCompressor.Systems.Optimizer.WizardProfile.Max,
-})
-{
-    var presetSettings = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.For(preset);
-    Assert(presetSettings.Png, $"Preset {preset} no longer recompresses PNG without loss.");
-    Assert(presetSettings.TexturesLine.EndsWith(GmodAddonCompressor.Systems.Optimizer.WizardProfiles.PngSuffix, StringComparison.Ordinal),
-        $"Preset {preset} does not mention the lossless PNG step.");
-}
-Assert(customStream.Png, "Personalizado no longer recompresses PNG by default.");
+// Audio stream (audio_stream) & PNG quality-guarded contracts across presets and Personalizado:
+// - Lossless ("Sem perda") stays strictly lossless: exact models, exact textures, strictly lossless PNG, sounds untouched.
+// - Balanced ("Custo-benefício") uses GMOS v9 stream models, GMOT v3 stream textures, quality-guarded PNG, and Audio Stream Ultra-Clean (index 2).
+// - Max ("Máximo") uses GMOS v9 stream models, GMOT v3 stream_max textures, quality-guarded PNG, and Audio Stream Compacto / Balanced (index 3).
+var losslessProfile = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.For(GmodAddonCompressor.Systems.Optimizer.WizardProfile.Lossless);
+Assert(losslessProfile.Models && losslessProfile.ModelsScreenProfileIndex == 4, "Sem perda lost exact models.");
+Assert(losslessProfile.Textures && losslessProfile.CompressScreenProfileIndex == 3, "Sem perda lost exact textures.");
+Assert(!losslessProfile.IncludeWav, "Sem perda must leave sounds untouched.");
+Assert(losslessProfile.Png && !losslessProfile.PngQualityGuarded, "Sem perda must keep PNG strictly lossless.");
+Assert(losslessProfile.TexturesLine.EndsWith(GmodAddonCompressor.Systems.Optimizer.WizardProfiles.PngSuffix, StringComparison.Ordinal),
+    "Sem perda does not mention the strictly lossless PNG step.");
+
+Assert(balancedProfile.Models && balancedProfile.ModelsScreenProfileIndex == 3, "Custo-benefício must use stream models.");
+Assert(balancedProfile.IncludeWav && balancedProfile.WavOptimizationIndex == 2, "Custo-benefício must use Audio Stream Ultra-Clean (index 2).");
+Assert(balancedProfile.Png && balancedProfile.PngQualityGuarded, "Custo-benefício must enable quality-guarded PNG.");
+Assert(balancedProfile.TexturesLine.EndsWith(GmodAddonCompressor.Systems.Optimizer.WizardProfiles.PngGuardedSuffix, StringComparison.Ordinal),
+    "Custo-benefício does not announce the quality-guarded PNG step.");
+
+Assert(maxProfile.Models && maxProfile.ModelsScreenProfileIndex == 3, "Máximo must use stream models.");
+Assert(maxProfile.IncludeWav && maxProfile.WavOptimizationIndex == 3, "Máximo must use Audio Stream Compacto / Balanced (index 3).");
+Assert(maxProfile.Png && maxProfile.PngQualityGuarded, "Máximo must enable quality-guarded PNG.");
+Assert(maxProfile.TexturesLine.EndsWith(GmodAddonCompressor.Systems.Optimizer.WizardProfiles.PngGuardedSuffix, StringComparison.Ordinal),
+    "Máximo does not announce the quality-guarded PNG step.");
+
+// SoundChoices & PngChoices in Personalizado:
+var soundStreamChoice = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.Find(
+    GmodAddonCompressor.Systems.Optimizer.WizardProfiles.SoundChoices, "stream");
+Assert(soundStreamChoice.Key == "stream" && soundStreamChoice.Index == 2, "Sound choice Stream lost index 2.");
+var soundCompactChoice = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.Find(
+    GmodAddonCompressor.Systems.Optimizer.WizardProfiles.SoundChoices, "stream_compact");
+Assert(soundCompactChoice.Key == "stream_compact" && soundCompactChoice.Index == 3, "Sound choice Stream compacto lost index 3.");
+var soundAdaptiveChoice = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.Find(
+    GmodAddonCompressor.Systems.Optimizer.WizardProfiles.SoundChoices, "adaptive");
+Assert(soundAdaptiveChoice.Key == "adaptive" && soundAdaptiveChoice.Index == 1, "Sound choice Adaptativo lost index 1.");
+var soundManualChoice = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.Find(
+    GmodAddonCompressor.Systems.Optimizer.WizardProfiles.SoundChoices, "manual");
+Assert(soundManualChoice.Key == "manual" && soundManualChoice.Index == 0, "Sound choice Manual lost index 0.");
+
+var customAudioStream = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.ForCustom("stream", "stream", "stream", 0, 0, 0, false, true, true);
+Assert(customAudioStream.IncludeWav && customAudioStream.WavOptimizationIndex == 2 && customAudioStream.Png && customAudioStream.PngQualityGuarded,
+    "Personalizado Stream audio + guarded PNG did not configure correctly.");
+var customAudioCompact = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.ForCustom("stream", "stream_max", "stream_compact", 0, 0, 0, false, true, false);
+Assert(customAudioCompact.IncludeWav && customAudioCompact.WavOptimizationIndex == 3 && customAudioCompact.Png && !customAudioCompact.PngQualityGuarded,
+    "Personalizado Stream compacto + lossless PNG did not configure correctly.");
+Assert(customAudioCompact.TexturesLine.EndsWith(GmodAddonCompressor.Systems.Optimizer.WizardProfiles.PngSuffix, StringComparison.Ordinal),
+    "Personalizado lossless PNG did not emit the lossless PNG suffix.");
+
+Assert(customStream.Png && !customStream.PngQualityGuarded, "Personalizado ForCustom default must remain strictly lossless PNG.");
 var customPngOnly = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.ForCustom("none", "none", "none", 0, 0, 0, false, true);
-Assert(customPngOnly.Png && !customPngOnly.Textures && !customPngOnly.IncludeWav,
+Assert(customPngOnly.Png && !customPngOnly.PngQualityGuarded && !customPngOnly.Textures && !customPngOnly.IncludeWav,
     "Personalizado cannot run the lossless PNG step on its own.");
 var customNoPng = GmodAddonCompressor.Systems.Optimizer.WizardProfiles.ForCustom("none", "stream", "none", 0, 0, 0, false, false);
-Assert(!customNoPng.Png && !customNoPng.TexturesLine.Contains("PNG", StringComparison.Ordinal),
+Assert(!customNoPng.Png && !customNoPng.PngQualityGuarded && !customNoPng.TexturesLine.Contains("PNG", StringComparison.Ordinal),
     "Personalizado with PNG off still announces the PNG step.");
 Assert(GmodAddonCompressor.Systems.Reporting.AddonInventory.Classify("materials/entities/weapon.png")
        == GmodAddonCompressor.Systems.Reporting.AddonFileKind.Textures, "PNG files are not counted as textures.");

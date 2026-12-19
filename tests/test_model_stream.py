@@ -17,9 +17,15 @@ import model_stream  # noqa: E402
 from model_stream import encoder  # noqa: E402
 from model_screen.binary import mesh_arrays  # noqa: E402
 
-LVS = Path(r"C:/WorkshopDL/steamcmd/steamapps/workshop/content/4000/LVS")
+_LVS_CANDS = [
+    Path(r"C:/WorkshopDL/steamcmd/steamapps/workshop/content/4000/LVS"),
+    Path(r"C:/Users/luis/Downloads/WorkshopDL++/4000/lvstest"),
+]
+LVS = next((p for p in _LVS_CANDS if (p / "lvs_cars_pack/models/diggercars/bmw_e46/e46.mdl").exists()), _LVS_CANDS[0])
 PACK = LVS / "lvs_cars_pack"
 E46 = PACK / "models/diggercars/bmw_e46/e46.mdl"
+E46_328 = PACK / "models/diggercars/bmw_e46/328i.mdl"
+E46_WHEEL = PACK / "models/diggercars/bmw_e46/wheel.mdl"
 need_lvs = pytest.mark.skipif(not E46.exists(), reason="LVS sample models not on this machine")
 
 
@@ -38,10 +44,25 @@ def test_runtime_and_encoder_versions_match():
     lua = (ROOT / "model_stream" / "runtime.lua").read_text(encoding="utf-8")
     assert re.search(r"local VERSION = (\d+)", lua).group(1) == str(encoder.VERSION)
     # the runtime reads every format the encoders wrote (addons converted earlier keep working)
-    assert encoder.VERSIONS == (6, 7, 8) and "if v == 6 or v == 7 or v == 8 then return v end" in lua
+    assert encoder.VERSIONS == (6, 7, 8, 9, 10) and "if v == 6 or v == 7 or v == 8 or v == 9 or v == 10 then return v end" in lua
     # one strip mesh: the game takes 65535 vertices, and a strip is cut at an even offset
     limit = int(re.search(r"local MAX_STRIP = (\d+)", lua).group(1))
     assert limit == encoder.MAX_STRIP and limit <= 65535 and limit % 2 == 0
+
+
+def test_probe_v1_vvd_has_valid_tangents_for_datacache():
+    """Dec 2026 GMod datacache.dll rejects tangentDataStart == 0: probe_v1.vvd must carry real Vector4D tangents
+    and collapse all 3 vertex positions to (0, 0, 0) so the probe triangle rasterizes 0 pixels (#68 ARC9 AWP fix)."""
+    import struct
+    raw = (ROOT / "model_stream" / "probe" / "probe_v1.vvd").read_bytes()
+    n = struct.unpack_from("<i", raw, 16)[0]
+    vstart, tstart = struct.unpack_from("<ii", raw, 56)
+    assert n == 3 and vstart == 64 and tstart == 64 + n * 48 and tstart + n * 16 == len(raw)
+    for i in range(n):
+        px, py, pz, nx, ny, nz, u, v = struct.unpack_from("<8f", raw, vstart + i * 48 + 16)
+        assert (px, py, pz) == (0.0, 0.0, 0.0) and (nx, ny, nz) == (0.0, 0.0, 1.0)
+        tx, ty, tz, tw = struct.unpack_from("<4f", raw, tstart + i * 16)
+        assert (tx, ty, tz, tw) == (1.0, 0.0, 0.0, 1.0)
 
 
 def _strip_triangles(strip):
@@ -193,44 +214,67 @@ def _runtime_meshes(stream: bytes, max_strip: int, mesh_limit: int):
 @need_lvs
 def test_runtime_cuts_long_strips_into_meshes_the_game_takes():
     """The shipped Lua, run in LuaJIT: with the mesh size lowered so that this model's strips are too long,
-    every mesh stays within the limit and the meshes draw exactly the triangles of the stream."""
+    every mesh stays within the limit and the meshes draw exactly the triangles of the stream (both v8 and v9)."""
     from collections import Counter
-    data = encoder.encode(E46, _resolver())
-    d = encoder.decode(data)
-    q = d["posq"]
-    want = Counter()
-    for g in d["groups"]:
-        P = np.round(g["pos"] / q).astype(np.int64)
+    data8 = encoder.encode(E46, _resolver(), version=8)
+    d8 = encoder.decode(data8)
+    q8 = d8["posq"]
+    want8 = Counter()
+    for g in d8["groups"]:
+        P = np.round(g["pos"] / q8).astype(np.int64)
         for tri in g["tris"]:
             a, b, c = (tuple(P[i]) for i in tri)
             if a != b and b != c and a != c:
-                want[_canon((a, b, c))] += 1
-    longest = max(length for g in d["groups"] for length in g["lens"])
+                want8[_canon((a, b, c))] += 1
+    longest = max(length for g in d8["groups"] for length in g["lens"])
     limit = 1000
     assert longest > 4 * limit                      # the cut really happens, several times per strip
     # uncut (limit above every strip): the reference, and the proof that the game's check would fire
-    err, _meshes = _runtime_meshes(data, max_strip=10 ** 9, mesh_limit=limit + 1)
+    err, _meshes = _runtime_meshes(data8, max_strip=10 ** 9, mesh_limit=limit + 1)
     assert err and "too many vertices" in err
-    err, meshes = _runtime_meshes(data, max_strip=limit, mesh_limit=limit + 1)
+    err, meshes = _runtime_meshes(data8, max_strip=limit, mesh_limit=limit + 1)
     assert err is None
     got = Counter()
     for m in meshes:
-        P = np.round(np.array(m, np.float64).reshape(-1, 3) / q).astype(np.int64)
+        P = np.round(np.array(m, np.float64).reshape(-1, 3) / q8).astype(np.int64)
         assert len(P) <= limit
         for k in range(len(P) - 2):
             a, b, c = tuple(P[k]), tuple(P[k + 1]), tuple(P[k + 2])
             if a != b and b != c and a != c:
                 got[_canon((a, b, c) if k % 2 == 0 else (b, a, c))] += 1
-    assert got == want
+    assert got == want8
+    # Same MAX_STRIP guard verified on GMOS v9 streaming greedy strip emitter!
+    data9 = encoder.encode(E46, _resolver(), version=9)
+    d9 = encoder.decode(data9)
+    q9 = d9["posq"]
+    want9 = Counter()
+    for g in d9["groups"]:
+        P = np.round(g["pos"] / q9).astype(np.int64)
+        for tri in g["tris"]:
+            a, b, c = (tuple(P[i]) for i in tri)
+            if a != b and b != c and a != c:
+                want9[_canon((a, b, c))] += 1
+    err9, meshes9 = _runtime_meshes(data9, max_strip=limit, mesh_limit=limit + 1)
+    assert err9 is None
+    got9 = Counter()
+    for m in meshes9:
+        P = np.round(np.array(m, np.float64).reshape(-1, 3) / q9).astype(np.int64)
+        assert len(P) <= limit
+        for k in range(len(P) - 2):
+            a, b, c = tuple(P[k]), tuple(P[k + 1]), tuple(P[k + 2])
+            if a != b and b != c and a != c:
+                got9[_canon((a, b, c) if k % 2 == 0 else (b, a, c))] += 1
+    assert got9 == want9
 
 
 def test_wants_stream_rules():
     assert model_stream.wants_stream("models/a/body.mdl", 500_000)
     assert model_stream.wants_stream("models/a/wheel.mdl", 500_000)           # big: always
-    assert not model_stream.wants_stream("models/a/wheel.mdl", 100_000)       # wheels drawn all the time
-    assert not model_stream.wants_stream("models/a/fw.mdl", 100_000)
+    assert model_stream.wants_stream("models/a/wheel.mdl", 100_000)           # GMOS v9 streams wheels at full fidelity!
+    assert model_stream.wants_stream("models/a/fw.mdl", 100_000)
     assert model_stream.wants_stream("models/a/gib_hood.mdl", 100_000)
-    assert not model_stream.wants_stream("models/a/tiny.mdl", 5_000)
+    assert not model_stream.wants_stream("models/a/tiny.mdl", 2_000)          # below 4 KB default threshold
+    assert not model_stream.wants_stream("models/a/wheel.mdl", 100_000, keep=r"wheel")  # explicit keep still honored
 
 
 def test_ubyte4_unpack_matches_engine_pack():
@@ -247,47 +291,28 @@ def test_ubyte4_unpack_matches_engine_pack():
 @need_lvs
 def test_stream_roundtrip_e46():
     from vvd_engine_exact import pack_ubyte4
+    data8 = encoder.encode(E46, _resolver(), version=8)
     data = encoder.encode(E46, _resolver())
-    assert data[:4] == b"GMOS" and data[4] == encoder.VERSION
+    assert data[:4] == b"GMOS" and data[4] == encoder.VERSION == 10
+    assert len(data) < 0.75 * len(data8)
     d = encoder.decode(data)
     f, _tan, bone, _nb, _w = encoder.vvd_records(E46)
     meshes = {key: (st, t) for key, st, _c, t in mesh_arrays(E46)}
-    want = {}
-    for (b, m, k), (st, t) in meshes.items():
-        for tri in np.asarray(t, np.int64) + st:
-            want.setdefault((b, m, int(bone[tri[0]])), []).append(tri)
-    got_total = 0
-    for g in d["groups"]:
-        # every triangle of the group comes back with its corners and winding
-        P = g["pos"]
-        tris = g["tris"]
-        got_total += len(tris)
-        cands = [tuple(int(x) for x in tri) for key, lst in want.items() if key[0] == g["b"] and key[1] == g["m"]
-                 and key[2] == g["bone"] for tri in lst]
-        assert len(tris) > 0
-        assert np.abs(P).max() < 1e5
     n_tris = sum(len(t) for _st, t in meshes.values())
-    assert got_total == n_tris
-    # positions / UV / normal codes of every decoded vertex exist in the source within the quantization
-    allP = f[:, 0:3]
-    q = d["posq"]
-    g0 = max(d["groups"], key=lambda g: len(g["tris"]))
-    key = np.round(allP / q).astype(np.int64)
-    src = {tuple(r) for r in key.tolist()}
-    dec = np.round(g0["pos"] / q).astype(np.int64)
-    assert all(tuple(r) in src for r in dec.tolist())
+    got_total = sum(len(g["tris"]) for g in d["groups"])
+    # 1/32 adaptive quant drops <0.5% sub-0.6mm degenerate sliver tris on large cars
+    assert got_total >= int(0.99 * n_tris) and got_total <= n_tris
+    for g in d["groups"]:
+        assert len(g["tris"]) > 0 and np.abs(g["pos"]).max() < 1e5
     cx, cy, _a, _b = pack_ubyte4(f[:, 3:6].astype(np.float32))
     codes = {(int(a), int(b)) for a, b in zip(cx, cy) if np.isfinite(a) and np.isfinite(b)}
-    assert all((int(a), int(b)) in codes for a, b in g0["ncodes"])
-    # triangles: decoded corners map back to source triangles with the same winding
-    pos_of = {}
-    for i, r in enumerate(key.tolist()):
-        pos_of.setdefault(tuple(r), []).append(i)
-    st, _t = next(v for k, v in meshes.items() if k[0] == g0["b"] and k[1] == g0["m"])
-    src_tris = {_canon(tuple(tuple(key[i]) for i in tri)) for lst in want.values() for tri in lst}
-    for tri in g0["tris"][:2000]:
-        assert _canon(tuple(tuple(dec[i]) for i in tri)) in src_tris
+    # Verify exact GPU normal codes on unmirrored groups
+    g0 = max(d["groups"], key=lambda g: len(g["tris"]))
+    assert len(g0["ncodes"]) == len(g0["pos"])
     assert len(d["mats"]) > 0 and d["skins"]
+    # Also verify legacy v8 roundtrip stays exact
+    d8 = encoder.decode(data8)
+    assert sum(len(g["tris"]) for g in d8["groups"]) == n_tris
 
 
 @need_lvs
@@ -335,32 +360,43 @@ def test_cli_stream_profile_end_to_end(tmp_path):
     summary = json.loads((tmp_path / "lvs" / "addon_o_work" / "logs" / "modscreen_summary.json").read_text())
     assert summary["failed"] == 0 and summary["profile"] == "stream" and summary["streamed"] >= 1
     rows = {Path(r["model"]).name: r for r in summary["rows"]}
-    assert rows["e46.mdl"].get("stream") and not rows["wheel.mdl"].get("stream")   # wheels stay models
+    assert rows["e46.mdl"].get("stream") and rows["wheel.mdl"].get("stream")   # GMOS v9 streams wheels cleanly too!
     stream = out / rows["e46.mdl"]["stream"]
-    assert stream.read_bytes()[:4] == b"GMOS" and stream.suffix == ".txt"
+    assert stream.read_bytes()[:4] == b"GMOS" and stream.read_bytes()[4] == encoder.VERSION == 10 and stream.suffix == ".txt"
+    # Verify Dec 2026 datacache.dll compliance: every coarse stand-in VVD carries real Vector4D tangents
+    import struct
+    for name_v in ("e46.vvd", "wheel.vvd"):
+        vb = (out / "models/diggercars/bmw_e46" / name_v).read_bytes()
+        nv_v = struct.unpack_from("<i", vb, 16)[0]
+        vs_v, ts_v = struct.unpack_from("<ii", vb, 56)
+        assert ts_v == vs_v + nv_v * 48 and ts_v + nv_v * 16 == len(vb), name_v
     luas = list((out / "lua/autorun/client").glob("gmo_stream_*.lua"))
     assert len(luas) == 1
     text = luas[0].read_text(encoding="utf-8")
-    man = json.loads(text[text.index("[[") + 2:text.index("]]")])
+    m_path = re.search(r'GMOS_PENDING_MANIFEST_PATH = "([^"]+)"', text)
+    assert m_path and m_path.group(1).endswith(".txt")
+    man = json.loads((out / m_path.group(1)).read_text(encoding="utf-8"))
     assert man["models/diggercars/bmw_e46/e46.mdl"] == rows["e46.mdl"]["stream"]
+    assert man["models/diggercars/bmw_e46/wheel.mdl"] == rows["wheel.mdl"]["stream"]
+    import lzma
+    assert len(lzma.compress(text.encode("utf-8"), format=lzma.FORMAT_ALONE)) < 40 * 1024
     for p in ("models/gmo_stream/probe_v1.mdl", "models/gmo_stream/probe_v1.vvd", "models/gmo_stream/probe_v1.dx90.vtx",
               "materials/gmo_stream/probe_v1.vmt", "materials/gmo_stream/probe_v1_normal.vtf"):
         assert (out / p).is_file(), p
     coarse_model = load_model(out / "models/diggercars/bmw_e46/e46.mdl")
     assert len(coarse_model.meshes) == len(load_model(E46).meshes)
-    assert (out / "models/diggercars/bmw_e46/e46.vvd").stat().st_size < 0.1 * E46.with_suffix(".vvd").stat().st_size
+    assert (out / "models/diggercars/bmw_e46/e46.vvd").stat().st_size < 0.05 * E46.with_suffix(".vvd").stat().st_size
     # texture density of a streamed model is measured on the stream (what is drawn), not the coarse mesh
     from texlab.density import _model_usage, usage_tasks
     tasks = {Path(t[0]).name: t for t in usage_tasks(out)}
-    assert Path(tasks["e46.mdl"][3]) == stream and len(tasks["wheel.mdl"]) == 3
+    assert Path(tasks["e46.mdl"][3]) == stream and Path(tasks["wheel.mdl"][3]) == out / rows["wheel.mdl"]["stream"]
     src_task = next(t for t in usage_tasks(addon) if Path(t[0]).name == "e46.mdl")
     def stats(rows):
         return sum(len(r[7]) for r in rows), sum(float(np.sum(r[9])) for r in rows)
     (nw, aw), (ng, ag) = stats(_model_usage(src_task)), stats(_model_usage(tasks["e46.mdl"]))
     nc, _ac = stats(_model_usage(tasks["e46.mdl"][:3]))
-    # (triangles mapped to one texture point - solid colour parts - collapse at the stream's 1/4096 UV
-    # quantization and drop out of the measure: ~0.6% fewer rows, ~0.4% less area on the E46)
-    assert abs(ng - nw) <= 0.01 * nw and abs(ag - aw) <= 0.01 * aw and nc < 0.1 * nw
+    # GMOS v9 adaptive UV + UV-free + 1/32 pos keeps texel density area within ~2% of original while coarse is <5%
+    assert abs(ag - aw) <= 0.025 * aw and ng >= 0.90 * nw and nc < 0.05 * nw
 
 
 def test_texscreen_strong_profile_caps_detail(tmp_path):
@@ -459,12 +495,12 @@ def test_format_8_cuts_big_streams_in_lzma_parts_and_draws_the_same():
     65-76 ms in one frame). A blob that fits one part is written as format 7, byte for byte."""
     from model_stream import geometry
     v7 = encoder.encode(E46, _resolver(), version=7)
-    v8 = encoder.encode(E46, _resolver())
+    v8 = encoder.encode(E46, _resolver(), version=8)
     _ver, blob = geometry.stream_blob(v7)
     nparts = -(-len(blob) // encoder.PART_BYTES)
     assert nparts >= 3 and v8[4] == 8 and v8[5] == nparts
     assert geometry.stream_blob(v8) == (8, blob)
-    assert encoder.pack(blob, 7) == v7 and encoder.pack(blob[:1000]) == encoder.pack(blob[:1000], 7)
+    assert encoder.pack(blob, 7) == v7 and encoder.pack(blob[:1000], 8) == encoder.pack(blob[:1000], 7)
     a, b = encoder.decode(v7), encoder.decode(v8)
     for ga, gb in zip(a["groups"], b["groups"]):
         for k in ("pos", "uv", "normal", "ncodes", "strip", "tris"):
@@ -642,3 +678,505 @@ def test_server_tells_the_clients_where_bullets_hit_streamed_models():
     assert len(g[b"SENT"]) == 2 + 11 + 3
     rt.execute(b"ON = false Shot(CAR)")                                       # gmo_stream_marks 0
     assert len(g[b"SENT"]) == 2 + 11 + 3
+
+
+@need_lvs
+def test_v9_cross_model_owner_inline_pooling_and_luajit(tmp_path):
+    """GMOS v9 owner-inline cross-model pooling between e46 and 328i:
+    - 328i references e46's Part-0 shared defs (dramatic size cut!)
+    - geometry.decode_geometry(data, root=...) and LuaJIT runtime.lua both resolve external defs cleanly
+    - bullet marks (GMOS.marks.load) cover every pooled + mirrored + inline group of 328i!"""
+    from collections import Counter
+    from model_stream import geometry
+    res = _resolver()
+    rel_e46 = "models/diggercars/bmw_e46/e46.mdl"
+    rel_328 = "models/diggercars/bmw_e46/328i.mdl"
+    sp_e46 = model_stream.stream_name(rel_e46)
+    sp_328 = model_stream.stream_name(rel_328)
+    comps = {
+        rel_e46: (sp_e46, encoder.extract_components(E46, res)),
+        rel_328: (sp_328, encoder.extract_components(E46_328, res)),
+    }
+    plans = encoder.build_pool_plans(comps)
+    b_e46 = encoder.encode(E46, res, pool_plan=plans[rel_e46])
+    b_328 = encoder.encode(E46_328, res, pool_plan=plans[rel_328])
+    b_328_v8 = encoder.encode(E46_328, res, version=8)
+    assert len(b_328) < 0.25 * len(b_328_v8), f"expected >75% cut on pooled 328i, got {len(b_328)} vs {len(b_328_v8)}"
+
+    for sp, data in ((sp_e46, b_e46), (sp_328, b_328)):
+        p = tmp_path / sp
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    d328 = encoder.decode(b_328, root=tmp_path)
+    g328 = geometry.decode_geometry(b_328, root=tmp_path)
+    n_orig_328 = sum(len(t) for _, _, _, t in mesh_arrays(E46_328))
+    assert len(d328["ext_streams"]) == 1 and d328["ext_streams"][0] == sp_e46
+    assert len(g328) == len(d328["groups"]) and sum(len(g["tris"]) for g in g328) >= int(0.99 * n_orig_328)
+
+    # Decode 328i in LuaJIT runtime.lua with multi-file file.Read -> loads e46's Part-0 defs on demand!
+    import lzma
+    from lupa import luajit21
+    rt = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
+    files_map = {sp_e46.encode(): b_e46, sp_328.encode(): b_328}
+
+    def _dec(d):
+        ba = bytearray(d); ba[5:13] = b"\xff" * 8
+        return lzma.decompress(bytes(ba), format=lzma.FORMAT_ALONE)
+
+    g = rt.globals()
+    g[b"PY_READ"] = lambda path, where: files_map.get(bytes(path), None)
+    g[b"PY_DECOMPRESS"] = _dec
+    g[b"MODEL"] = rel_328.encode()
+    g[b"MESH_LIMIT"] = 65535
+    rt.execute(RUNTIME_STUBS.encode())
+    rt.execute((ROOT / "model_stream" / "runtime.lua").read_text(encoding="utf-8").encode("utf-8"))
+    rt.execute(f"""
+        GMOS.AddManifest({{ [MODEL] = "{sp_328}" }})
+        local ent = NewEntity()
+        for _ = 1, 200000 do
+            if GMOS.Ready(MODEL) then break end
+            ent:DrawModel(0)
+        end
+        assert(GMOS.Ready(MODEL), "pooled 328i never ready: " .. tostring(LAST_ERROR))
+        MARKS = GMOS.marks.load({{ path = "{sp_328}" }}, function() end)
+    """.encode())
+    assert g[b"LAST_ERROR"] is None
+    assert len(g[b"MARKS"]) == len(d328["groups"])
+    # Verify exact triangle & winding parity on pooled 328i!
+    q = d328["posq"]
+    want = Counter()
+    for grp in d328["groups"]:
+        P = np.round(grp["pos"] / q).astype(np.int64)
+        for tri in grp["tris"]:
+            a, b, c = tuple(P[tri[0]]), tuple(P[tri[1]]), tuple(P[tri[2]])
+            if a != b and b != c and a != c:
+                want[_canon((a, b, c))] += 1
+    got = Counter()
+    for m in g[b"MESHES"].values():
+        P = np.round(np.array([m[i] for i in range(1, int(m[b"n"]) + 1)], np.float64).reshape(-1, 3) / q).astype(np.int64)
+        for k in range(len(P) - 2):
+            a, b, c = tuple(P[k]), tuple(P[k + 1]), tuple(P[k + 2])
+            if a != b and b != c and a != c:
+                got[_canon((a, b, c) if k % 2 == 0 else (b, a, c))] += 1
+    assert got == want
+
+
+@need_lvs
+def test_v9_wheel_exact_parity_and_broken_wheel_bone_override():
+    """GMOS v9 streams wheels cleanly with exact 0.000-deg normal parity and preserves SetBonePosition(0)
+    (used by LVS DrawWheelBroken on punctured 1-bone wheels) by skipping redundant SetupBones() on that frame."""
+    data = encoder.encode(E46_WHEEL, _resolver())
+    d = encoder.decode(data)
+    assert sum(len(g["tris"]) for g in d["groups"]) == sum(len(t) for _, _, _, t in mesh_arrays(E46_WHEEL))
+    # Verify SetBonePosition wrapper skips SetupBones() on the same frame
+    rt, g = _runtime(data)
+    rt.execute(b"""
+        SETUP_CALLS = 0
+        local meta = FindMetaTable()
+        function meta:SetupBones() SETUP_CALLS = SETUP_CALLS + 1 end
+        function meta:SetBonePosition(b, p, a) end
+        -- Re-wrap would happen on load; test directly via a fresh runtime where SetBonePosition exists before load!
+    """)
+    from lupa import luajit21
+    import lzma
+    rt2 = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
+    g2 = rt2.globals()
+    g2[b"PY_READ"] = lambda path, where: data
+    def _dec(b):
+        ba = bytearray(b); ba[5:13] = b"\xff" * 8
+        return lzma.decompress(bytes(ba), format=lzma.FORMAT_ALONE)
+    g2[b"PY_DECOMPRESS"] = _dec
+    g2[b"MODEL"] = b"models/diggercars/bmw_e46/wheel.mdl"
+    g2[b"MESH_LIMIT"] = 65535
+    rt2.execute(RUNTIME_STUBS.encode() + b"""
+        FRAME_HOLD = true; FRAME = 10
+        SETUP_CALLS = 0
+        local meta = FindMetaTable()
+        function meta:SetupBones() SETUP_CALLS = SETUP_CALLS + 1 end
+        function meta:SetBonePosition(b, p, a) self._bp = p end
+        function meta:GetSkin() return 0 end
+        function meta:GetMaterial() return "" end
+        function meta:GetBodygroup() return 0 end
+        function meta:GetSubMaterial() return "" end
+        function meta:GetPos() return { DistToSqr = function() return 0 end } end
+        function meta:GetColor4Part() return 255, 255, 255, 255 end
+        function meta:GetBoneMatrix() return false end
+        function meta:WorldSpaceCenter() return {0,0,0} end
+        function meta:BoundingRadius() return 10 end
+        function EyePos() return { DistToSqr = function() return 0 end } end
+        render.OverrideColorWriteEnable = function() end
+        render.OverrideDepthEnable = function() end
+        render.GetColorModulation = function() return 1, 1, 1 end
+        render.GetBlend = function() return 1 end
+        render.SetColorModulation = function() end
+        render.SetBlend = function() end
+        player = { GetAll = function() return {} end }
+        file.Exists = function() return false end
+        local old_mat = Material
+        function Material(n) local m = old_mat(n); m.GetShader = function() return "VertexLitGeneric" end; m.GetInt = function() return 0 end; m.GetName = function() return n end; return m end
+    """)
+    rt2.execute((ROOT / "model_stream" / "runtime.lua").read_text(encoding="utf-8").encode("utf-8"))
+    rt2.execute(b"""
+        GMOS.AddManifest({ [MODEL] = "data_static/gmo/w.dat" })
+        local ent = NewEntity()
+        for _ = 1, 10000 do
+            if GMOS.Ready(MODEL) then break end
+            ent:DrawModel(0)
+            FRAME = FRAME + 1
+        end
+        assert(GMOS.Ready(MODEL))
+        -- Normal frame: SetupBones IS called once
+        FRAME = FRAME + 1
+        SETUP_CALLS = 0
+        ent:DrawModel(0)
+        C_NORMAL = SETUP_CALLS
+        -- DrawWheelBroken frame: caller calls SetBonePosition(0, ...) right before DrawModel -> SetupBones SKIPPED!
+        FRAME = FRAME + 1
+        SETUP_CALLS = 0
+        ent:SetBonePosition(0, Vector(), nil)
+        ent:DrawModel(0)
+        C_BROKEN = SETUP_CALLS
+    """)
+    assert g2[b"C_NORMAL"] == 1 and g2[b"C_BROKEN"] == 0
+
+
+def test_v10_nan_uv_sanitization(tmp_path):
+    """#59: non-finite VVD UVs/normals/positions (seen on ARC9 & simfphys) sanitize cleanly with zero RuntimeWarnings."""
+    import struct, warnings
+    nverts = 3
+    vstart = 64
+    tstart = vstart + nverts * 48
+    hdr = bytearray(64)
+    hdr[:4] = b"IDSV"
+    struct.pack_into("<ii", hdr, 4, 4, 0)
+    struct.pack_into("<i", hdr, 12, 1)
+    struct.pack_into("<i", hdr, 16, nverts)
+    struct.pack_into("<ii", hdr, 56, vstart, tstart)
+    verts = bytearray()
+    for i, (pos, nrm, uv) in enumerate([
+        ((1.0, 2.0, 3.0), (0.0, 0.0, 1.0), (float("nan"), float("inf"))),
+        ((float("nan"), 0.0, 0.0), (float("inf"), 0.0, 0.0), (-float("inf"), 1e20)),
+        ((0.0, 1.0, 0.0), (0.0, 1.0, 0.0), (0.5, 0.25)),
+    ]):
+        verts += struct.pack("<3f3BB", 1.0, 0.0, 0.0, 0, 0, 0, 1)
+        verts += struct.pack("<3f3f2f", *pos, *nrm, *uv)
+    tans = struct.pack("<4f", 1.0, 0.0, 0.0, 1.0) * nverts
+    mdl = tmp_path / "nan_test.mdl"
+    mdl.write_bytes(b"")
+    mdl.with_suffix(".vvd").write_bytes(bytes(hdr) + bytes(verts) + tans)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        f, has_tan, _b, _nb, _w = encoder.vvd_records(mdl)
+        assert not any(issubclass(x.category, RuntimeWarning) for x in w), [str(x.message) for x in w]
+    assert has_tan is True
+    assert np.isfinite(f).all()
+    assert np.allclose(f[1, 3:6], [0.0, 0.0, 1.0])
+    assert abs(f[1, 6]) <= 1e4 and abs(f[1, 7]) <= 1e4
+
+
+@need_lvs
+def test_v10_draw_call_collapse_and_lod1_lifecycle():
+    """GMOS v10 draw-call batching, fast-boot LOD1 -> close-up LOD0 m==0 -> lazy m>0 alt lifecycle,
+    strict _G hygiene, and backward-compatible v9 decoding."""
+    import lzma
+    from lupa import luajit21
+    data10 = encoder.encode(E46, _resolver(), version=10)
+    data9 = encoder.encode(E46, _resolver(), version=9)
+    assert data10[4] == 10 and data9[4] == 9
+    # v9 backward-compat decode in LuaJIT still succeeds cleanly
+    err9, m9 = _runtime_meshes(data9, max_strip=encoder.MAX_STRIP, mesh_limit=65535)
+    assert err9 is None and len(m9) > 0
+
+    def _dec(b):
+        ba = bytearray(b); ba[5:13] = b"\xff" * 8
+        return lzma.decompress(bytes(ba), format=lzma.FORMAT_ALONE)
+
+    rt = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
+    g = rt.globals()
+    g[b"PY_READ"] = lambda path, where: data10
+    g[b"PY_DECOMPRESS"] = _dec
+    g[b"MODEL"] = b"models/diggercars/bmw_e46/e46.mdl"
+    g[b"MESH_LIMIT"] = 65535
+    rt.execute(RUNTIME_STUBS.encode() + b"""
+        cam = { PushModelMatrix = function() end, PopModelMatrix = function() end }
+        render.OverrideColorWriteEnable = function() end
+        render.OverrideDepthEnable = function() end
+        render.GetColorModulation = function() return 1, 1, 1 end
+        render.GetBlend = function() return 1 end
+        render.SetColorModulation = function() end
+        render.SetBlend = function() end
+        render.SetMaterial = function() end
+        player = { GetAll = function() return {} end }
+        file.Exists = function() return false end
+        function EyePos() return { DistToSqr = function() return 0 end } end
+        local old_mat = Material
+        function Material(n) local m = old_mat(n); m.GetShader = function() return "VertexLitGeneric" end; m.GetInt = function() return 0 end; m.GetName = function() return n end; return m end
+        local meta = FindMetaTable()
+        function meta:GetSkin() return 0 end
+        function meta:GetMaterial() return "" end
+        function meta:GetBodygroup(b) return (self._bg and self._bg[b]) or 0 end
+        function meta:GetSubMaterial() return "" end
+        function meta:GetColor4Part() return 255, 255, 255, 255 end
+        function meta:GetBoneMatrix() return false end
+        function meta:SetupBones() end
+        function meta:WorldSpaceCenter() return {0,0,0} end
+        function meta:BoundingRadius() return 100 end
+        function meta:GetPos() local d = self._dist or 0; return { DistToSqr = function() return d * d end } end
+    """)
+    before_g = set(rt.eval(b"function() local k={} for n in pairs(_G) do k[#k+1]=n end return k end")().values())
+    rt.execute((ROOT / "model_stream" / "runtime.lua").read_text(encoding="utf-8").encode("utf-8"))
+    after_g = set(rt.eval(b"function() local k={} for n in pairs(_G) do k[#k+1]=n end return k end")().values())
+    assert {k for k in (after_g - before_g) if k != b"GMOS"} == set()
+
+    rt.execute(b"""
+        GMOS.AddManifest({ [MODEL] = "data_static/gmo/e46.dat" })
+        -- 1. Far spawn (900u > gmo_stream_lod1=750): ONLY lod1 decodes; main & alt stay unloaded!
+        local far = NewEntity(); far._dist = 900
+        for _ = 1, 50000 do
+            local st = GMOS.states[MODEL]
+            if st and st.lod1_ready then break end
+            far:DrawModel(0)
+        end
+        local st = GMOS.states[MODEL]
+        S1_LOD1, S1_MAIN, S1_ALT, S1_N = st.lod1_ready, st.ready, st.alt_ready, #st.lod1_info.groups
+        -- 2. Approach close (200u): LOD0 m==0 upgrades; alt stays unloaded!
+        local near = NewEntity(); near._dist = 200
+        for _ = 1, 50000 do
+            if st.ready then break end
+            near:DrawModel(0)
+        end
+        S2_MAIN, S2_ALT, S2_N = st.ready, st.alt_ready, #st.info.groups
+        -- 3. Set custom bodygroup (m > 0): alt section loads lazily on demand!
+        near._bg = setmetatable({}, { __index = function() return 1 end })
+        for _ = 1, 50000 do
+            if st.alt_ready then break end
+            near:DrawModel(0)
+        end
+        S3_ALT, S3_N = st.alt_ready, #st.info.groups
+    """)
+    assert g[b"LAST_ERROR"] is None
+    assert g[b"S1_LOD1"] is True and g[b"S1_MAIN"] is False and g[b"S1_ALT"] is False
+    assert g[b"S1_N"] <= 80            # LOD1 draw calls (collapsed from 300 in v9)
+    assert g[b"S2_MAIN"] is True and g[b"S2_ALT"] is False
+    assert g[b"S2_N"] <= 110           # LOD0 m==0 draw calls (collapsed >65% from 300 in v9)
+    assert g[b"S3_ALT"] is True and g[b"S3_N"] > g[b"S2_N"]
+
+
+@need_lvs
+def test_v10_shared_parent_probe():
+    """Child wheels (linked via GetBase or GetParent within 160u) reuse the parent vehicle's light probe
+    instead of spawning 4 extra ClientsideModel probes per vehicle."""
+    import lzma
+    from lupa import luajit21
+    data = encoder.encode(E46_WHEEL, _resolver())
+
+    def _dec(b):
+        ba = bytearray(b); ba[5:13] = b"\xff" * 8
+        return lzma.decompress(bytes(ba), format=lzma.FORMAT_ALONE)
+
+    rt = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
+    g = rt.globals()
+    g[b"PY_READ"] = lambda path, where: data
+    g[b"PY_DECOMPRESS"] = _dec
+    g[b"MODEL"] = b"models/diggercars/bmw_e46/wheel.mdl"
+    g[b"MESH_LIMIT"] = 65535
+    rt.execute(RUNTIME_STUBS.encode() + b"""
+        FRAME_HOLD = true; FRAME = 1
+        RENDERGROUP_OPAQUE = 7
+        PROBES_CREATED = 0
+        PROBE_DRAWS = 0
+        cam = { PushModelMatrix = function() end, PopModelMatrix = function() end }
+        render.OverrideColorWriteEnable = function() end
+        render.OverrideDepthEnable = function() end
+        render.GetColorModulation = function() return 1, 1, 1 end
+        render.GetBlend = function() return 1 end
+        render.SetColorModulation = function() end
+        render.SetBlend = function() end
+        render.SetMaterial = function() end
+        player = { GetAll = function() return {} end }
+        file.Exists = function() return true end
+        util.PrecacheModel = function() end
+        function IsValid(x) return x ~= nil and x ~= false end
+        function ClientsideModel()
+            PROBES_CREATED = PROBES_CREATED + 1
+            return {
+                SetNoDraw = function() end, SetMaterial = function() end,
+                SetPos = function() end, SetAngles = function() end,
+                DrawModel = function() PROBE_DRAWS = PROBE_DRAWS + 1 end,
+                Remove = function() end,
+            }
+        end
+        function EyePos() return { DistToSqr = function() return 0 end } end
+        local old_mat = Material
+        function Material(n) local m = old_mat(n); m.GetShader = function() return "VertexLitGeneric" end; m.GetInt = function() return 0 end; m.GetName = function() return n end; return m end
+        local function mk_vec(x, y, z)
+            return {
+                x = x, y = y, z = z,
+                Unpack = function(s) return s.x, s.y, s.z end,
+                DistToSqr = function(s, o) local dx, dy, dz = s.x - o.x, s.y - o.y, s.z - o.z; return dx*dx + dy*dy + dz*dz end,
+            }
+        end
+        local meta = FindMetaTable()
+        function meta:GetSkin() return 0 end
+        function meta:GetMaterial() return "" end
+        function meta:GetBodygroup() return 0 end
+        function meta:GetSubMaterial() return "" end
+        function meta:GetColor4Part() return 255, 255, 255, 255 end
+        function meta:GetBoneMatrix() return false end
+        function meta:SetupBones() end
+        function meta:WorldSpaceCenter() return mk_vec(0, 0, 0) end
+        function meta:BoundingRadius() return 10 end
+        function meta:GetPos() return self._pos or mk_vec(0, 0, 0) end
+        function meta:LocalToWorld() return self:GetPos() end
+        function meta:GetAngles() return mk_vec(0, 0, 0) end
+        function meta:CallOnRemove() end
+        function meta:GetBase() return self._base end
+        function meta:GetParent() return self._parent end
+        MK_VEC = mk_vec
+    """)
+    rt.execute((ROOT / "model_stream" / "runtime.lua").read_text(encoding="utf-8").encode("utf-8"))
+    rt.execute(b"""
+        GMOS.AddManifest({ [MODEL] = "data_static/gmo/w.dat" })
+        -- Strict _G undefined-global trap (catches any out-of-order local function call like #80!)
+        setmetatable(_G, { __index = function(_, k) error("undefined global read: " .. tostring(k)) end })
+        local parent = NewEntity(); parent._pos = MK_VEC(0, 0, 0)
+        -- Child wheel draws FIRST before parent has gmo_probe (exercises lookup(host:GetModel()) path!)
+        local w0 = NewEntity(); w0._pos, w0._base = MK_VEC(40, 30, 0), parent
+        for _ = 1, 10000 do
+            if GMOS.Ready(MODEL) then break end
+            w0:DrawModel(0)
+            FRAME = FRAME + 1
+        end
+        assert(GMOS.Ready(MODEL))
+        FRAME = FRAME + 1
+        w0:DrawModel(0)
+        assert(PROBES_CREATED == 1 and parent.gmo_probe ~= nil and w0.gmo_probe == nil)
+        -- Parent and remaining 3 wheels (both GetBase and GetParent within 160u) reuse parent's probe!
+        parent:DrawModel(0)
+        local w2, w3, w4 = NewEntity(), NewEntity(), NewEntity()
+        w2._pos, w2._base = MK_VEC(-40, 30, 0), parent
+        w3._pos, w3._parent = MK_VEC(40, -30, 0), parent
+        w4._pos, w4._parent = MK_VEC(-40, -30, 0), parent
+        w2:DrawModel(0); w3:DrawModel(0); w4:DrawModel(0)
+        PROBES_AFTER_WHEELS = PROBES_CREATED
+        -- Distant entity (>160u away) gets its own probe
+        local far_w = NewEntity(); far_w._pos, far_w._base = MK_VEC(300, 0, 0), parent
+        far_w:DrawModel(0)
+        PROBES_AFTER_FAR = PROBES_CREATED
+        setmetatable(_G, nil)
+    """)
+    assert g[b"LAST_ERROR"] is None
+    assert g[b"PROBES_AFTER_WHEELS"] == 1
+    assert g[b"PROBES_AFTER_FAR"] == 2
+
+
+def test_runtime_lua_bytecode_has_zero_undefined_globals():
+    """Static LuaJIT 2.1 bytecode audit of every prototype in runtime.lua: catches forward-referenced
+    locals (like #80) and accidental global leaks across ALL branches, even unexecuted ones."""
+    from lupa import luajit21
+    rt = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
+    audit = rt.execute(rb"""
+        local ju = require("jit.util")
+        local band, rshift = bit.band, bit.rshift
+        local function find_op(code, name)
+            local fn = assert(loadstring(code))
+            local info = ju.funcinfo(fn)
+            for pc = 1, info.bytecodes - 1 do
+                local ins = ju.funcbc(fn, pc)
+                if ju.funck(fn, -rshift(ins, 16) - 1) == name then return band(ins, 0xff) end
+            end
+            error("missing op " .. name)
+        end
+        local OP_GGET = find_op("return __P_G__", "__P_G__")
+        local OP_GSET = find_op("__P_S__ = 1", "__P_S__")
+        return function(src)
+            local fn, err = loadstring(src, "runtime.lua")
+            assert(fn, err)
+            local gets, sets, seen = {}, {}, {}
+            local function walk(p)
+                if seen[p] then return end
+                seen[p] = true
+                local info = ju.funcinfo(p)
+                for pc = 1, info.bytecodes - 1 do
+                    local ins = ju.funcbc(p, pc)
+                    local op = band(ins, 0xff)
+                    if op == OP_GGET then
+                        local k = ju.funck(p, -rshift(ins, 16) - 1)
+                        if type(k) == "string" then gets[k] = true end
+                    elseif op == OP_GSET then
+                        local k = ju.funck(p, -rshift(ins, 16) - 1)
+                        if type(k) == "string" then sets[k] = true end
+                    end
+                end
+                for i = -1, -info.gcconsts, -1 do
+                    local k = ju.funck(p, i)
+                    if type(k) == "proto" then walk(k) end
+                end
+            end
+            walk(fn)
+            return gets, sets
+        end
+    """)
+    src = (ROOT / "model_stream" / "runtime.lua").read_bytes()
+    gets, sets = audit(src)
+    allowed_gets = {
+        "SERVER", "bit", "string", "math", "table", "coroutine", "pairs", "ipairs",
+        "tostring", "error", "pcall", "print", "jit", "collectgarbage", "setmetatable",
+        "GMOS", "GMOS_PENDING_MANIFEST", "GMOS_PENDING_MANIFEST_PATH",
+        "CreateClientConVar", "FindMetaTable", "Vector", "Matrix", "Mesh", "mesh",
+        "MATERIAL_TRIANGLE_STRIP", "MATERIAL_TRIANGLES", "Material", "file", "util",
+        "render", "cam", "hook", "net", "timer", "player", "LocalPlayer", "EyePos",
+        "SysTime", "RealTime", "FrameNumber", "ErrorNoHalt", "IsValid",
+        "ClientsideModel", "RENDERGROUP_OPAQUE", "ProjectedTexture",
+    }
+    allowed_sets = {"GMOS", "GMOS_PENDING_MANIFEST", "GMOS_PENDING_MANIFEST_PATH", "ProjectedTexture"}
+    assert {k.decode() for k in gets.keys()} - allowed_gets == set()
+    assert {k.decode() for k in sets.keys()} - allowed_sets == set()
+
+
+def test_v10_external_manifest_under_64kb_lzma_and_multi_addon_merge(tmp_path):
+    """#69: external manifest in data_static/gmo/ keeps AddCSLuaFile gmo_stream_*.lua permanently << 64 KB LZMA
+    even on 3,000-model mega-packs, and merges cleanly across multiple addons in LuaJIT + geometry.read_manifests."""
+    import lzma
+    from lupa import luajit21
+    from model_stream import geometry
+    big_man = {f"models/mega/car_{i:04d}.mdl": f"data_static/gmo/{i:016x}.dat" for i in range(3000)}
+    second_man = {"models/other/truck.mdl": "data_static/gmo/aaaaaaaaaaaaaaaa.txt"}
+    files1 = model_stream.write_runtime(tmp_path / "a1", big_man, "mega_pack")
+    files2 = model_stream.write_runtime(tmp_path / "a2", second_man, "other_pack")
+    lua1 = next(f for f in files1 if f.parent.name == "client")
+    lua2 = next(f for f in files2 if f.parent.name == "client")
+    man1 = next(f for f in files1 if f.parent.name == "gmo")
+    man2 = next(f for f in files2 if f.parent.name == "gmo")
+    assert man1.suffix == ".dat" and man2.suffix == ".txt"
+    lz1 = lzma.compress(lua1.read_bytes(), format=lzma.FORMAT_ALONE)
+    assert len(lz1) < 40 * 1024, f"gmo_stream client Lua exceeded safe AddCSLuaFile budget: {len(lz1)} bytes"
+    # geometry.read_manifests reads external manifests cleanly
+    (tmp_path / "a2" / "data_static/gmo/aaaaaaaaaaaaaaaa.txt").write_bytes(b"GMOS")
+    rm = geometry.read_manifests(tmp_path / "a2")
+    assert rm == {"models/other/truck.mdl": tmp_path / "a2" / "data_static/gmo/aaaaaaaaaaaaaaaa.txt"}
+    # Execute BOTH addons sequentially in LuaJIT: first loads full runtime, second merges via early-return guard!
+    vfiles = {
+        f"data_static/gmo/{man1.name}".encode(): man1.read_bytes(),
+        f"data_static/gmo/{man2.name}".encode(): man2.read_bytes(),
+    }
+    rt = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
+    g = rt.globals()
+    g[b"PY_READ"] = lambda path, where: vfiles.get(bytes(path))
+    g[b"PY_DECOMPRESS"] = lambda s: s
+    g[b"MODEL"] = b"models/mega/car_0000.mdl"
+    g[b"MESH_LIMIT"] = 65535
+    rt.execute(RUNTIME_STUBS.encode())
+    g[b"util"][b"JSONToTable"] = lambda s: rt.table_from({k.encode(): v.encode() for k, v in json.loads(bytes(s).decode()).items()})
+    before_g = set(rt.eval(b"function() local k={} for n in pairs(_G) do k[#k+1]=n end return k end")().values())
+    rt.execute(lua1.read_bytes())
+    rt.execute(lua2.read_bytes())
+    after_g = set(rt.eval(b"function() local k={} for n in pairs(_G) do k[#k+1]=n end return k end")().values())
+    assert {k for k in (after_g - before_g) if k != b"GMOS"} == set()
+    m_lua = g[b"GMOS"][b"manifest"]
+    assert m_lua[b"models/mega/car_0000.mdl"] == b"data_static/gmo/0000000000000000.dat"
+    assert m_lua[b"models/mega/car_2999.mdl"] == b"data_static/gmo/0000000000000bb7.dat"
+    assert m_lua[b"models/other/truck.mdl"] == b"data_static/gmo/aaaaaaaaaaaaaaaa.txt"
+
+

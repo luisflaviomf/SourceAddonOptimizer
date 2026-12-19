@@ -486,3 +486,81 @@ def test_worker_processes_keep_the_numeric_library_on_one_thread(monkeypatch):
         assert pool.submit(os.getenv, "OMP_NUM_THREADS").result() == "1"
     free = jobs.free_memory_gb()
     assert free is None or free > 0
+
+
+def test_stream_resolution_codesign_protects_sparse_gauges(tmp_path):
+    """_apply_stream_codesign promotes sparse crisp gauges/badges whose fine lines are destroyed by 2x downscale,
+    while leaving dense non-gauge textures untouched."""
+    from texlab.screen_compress import Item, _apply_stream_codesign
+    from tests.test_texture_stream import make_dxt_vtf
+
+    # Sparse crisp tachometer (dark dial + bright 1px white tick marks & rings: 2x downscale drops SSIM < 0.85)
+    h, w = 512, 512
+    gauge = np.zeros((h, w, 4), dtype=np.float64)
+    gauge[..., 3] = 255.0
+    for y in range(40, 470, 6):
+        gauge[y, 60:450, :3] = 240.0
+    for x in range(60, 450, 8):
+        gauge[40:470, x, :3] = 240.0
+    gauge_path = tmp_path / "tacho_e.vtf"
+    gauge_path.write_bytes(make_dxt_vtf(gauge, 13))
+
+    # Dense noisy non-gauge texture
+    rng = np.random.default_rng(77)
+    rust_path = tmp_path / "rust_skin.vtf"
+    rust_path.write_bytes(make_vtf(512, 512, 13, rng))
+
+    it_gauge = Item("materials/models/car/tacho_e.vtf", "models/car/tacho_e", gauge_path,
+                    drop=1, out_fmt=13, action="reduce", before=gauge_path.stat().st_size)
+    it_rust = Item("materials/models/car/rust_skin.vtf", "models/car/rust_skin", rust_path,
+                   drop=1, out_fmt=13, action="reduce", before=rust_path.stat().st_size)
+    promoted = _apply_stream_codesign([it_gauge, it_rust])
+    assert promoted == 1
+    assert it_gauge.drop == 0 and it_gauge.reason == "stream_codesign"
+    assert it_rust.drop == 1 and it_rust.action == "reduce"
+
+
+def test_stream_resolution_codesign_protects_sparse_alpha_reticle_and_nomip(tmp_path):
+    """Sparse crisp reticle/scope textures (e.g. ARC9 NOMIP BGRA8888 reticles) stay native resolution
+    and keep their uncompressed format (rebuild cleared) when 2x downscale would blur fine lines."""
+    from texlab.screen_compress import Item, _apply_stream_codesign
+    from tests.test_texture_stream import make_raw_vtf
+
+    h, w = 512, 512
+    ret = np.zeros((h, w, 4), dtype=np.float64)
+    # Thin 1-2px bright red crosshair & chevron (<2% foreground area)
+    ret[255:257, 180:332, :3] = [255.0, 20.0, 20.0]
+    ret[180:332, 255:257, :3] = [255.0, 20.0, 20.0]
+    ret[255:257, 180:332, 3] = 255.0
+    ret[180:332, 255:257, 3] = 255.0
+    # Write single-level NOMIP BGRA8888 VTF (fmt=12, flags=0x2300)
+    raw = bytearray(make_raw_vtf(ret, 12))
+    v = read_vtf(bytes(raw))
+    vtf_bytes = write_vtf(v, 12, w, h, [v.level_data(0)], flags=0x2300)
+    p = tmp_path / "reticle_chevron.vtf"
+    p.write_bytes(vtf_bytes)
+
+    it = Item("materials/models/weapons/optics/reticle_chevron.vtf",
+              "models/weapons/optics/reticle_chevron", p,
+              drop=1, out_fmt=15, action="reduce", rebuild="convert", before=p.stat().st_size)
+    promoted = _apply_stream_codesign([it])
+    assert promoted == 1
+    assert it.drop == 0 and it.rebuild == "" and it.out_fmt == 12
+    assert it.action == "keep" and it.reason == "stream_codesign"
+
+
+def test_firstperson_detects_attachment_models_from_lua(tmp_path):
+    """ATT.Model assignments in weapon attachment Lua files are classified as near first-person models."""
+    from texlab import firstperson
+
+    addon = tmp_path / "arc9_att_addon"
+    lua_dir = addon / "lua" / "arc9" / "common" / "attachments"
+    lua_dir.mkdir(parents=True)
+    (lua_dir / "optic_acog.lua").write_text(
+        'local ATT = {}\nATT.PrintName = "ACOG"\nATT.Model = "models/weapons/atts/acog.mdl"\n',
+        encoding="utf-8",
+    )
+    classes = firstperson.classify(addon)
+    assert classes.get("models/weapons/atts/acog.mdl") == "near"
+
+

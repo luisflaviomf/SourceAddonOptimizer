@@ -21,6 +21,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--threads", type=int, default=0, help="oxipng threads (default: half the logical CPUs)")
     ap.add_argument("--keep-format", action="store_true",
                     help="keep the colour type and bit depth of every file (only recompress)")
+    ap.add_argument("--quality-guarded", action="store_true",
+                    help="opt-in quality-guarded 256-colour palette (premult PSNR>=35 dB, alpha>=38 dB, SSIM>=0.980; "
+                         "falls back to strict lossless oxipng otherwise)")
+    ap.add_argument("--mode", choices=["lossless", "guarded_p256"], default=None,
+                    help="compression mode (default: lossless)")
     ap.add_argument("--files-from", default=None,
                     help="UTF-8 text file with one PNG path per line (relative to the addon or absolute); "
                          "default: every PNG of the addon")
@@ -35,7 +40,9 @@ def main(argv: list[str]) -> int:
     if oxipng is None or not oxipng.is_file():
         print("[ERROR] oxipng.exe not found in the tool package; PNG files were not changed.", flush=True)
         return 2
-    print(f"== PNG: lossless recompression ({oxipng.name}) ==", flush=True)
+    mode = args.mode or ("guarded_p256" if args.quality_guarded else "lossless")
+    label = "quality-guarded P256 + lossless fallback" if mode == "guarded_p256" else "lossless recompression"
+    print(f"== PNG: {label} ({oxipng.name}) ==", flush=True)
     files = None
     if args.files_from:
         try:
@@ -45,7 +52,7 @@ def main(argv: list[str]) -> int:
             return 2
         files = [line.strip() for line in lines if line.strip()]
     report = optimize_tree(root, oxipng=oxipng, work=args.work, threads=args.threads or None,
-                           keep_format=args.keep_format, files=files)
+                           keep_format=args.keep_format, files=files, mode=mode)
     for reason, count in sorted(report["skipped"].items()):
         print(f"[PNGLOSSLESS] left as it was: {count} ({reason})", flush=True)
     if args.report:

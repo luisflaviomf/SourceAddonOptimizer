@@ -81,7 +81,7 @@ def _build(mdl, resolver):
     from model_screen.uvtol import mesh_uv_tolerance
     p = PROFILES["strong_mirror"]
     plan = RM.build(mdl, p, mesh_uv_tolerance(mdl, resolver), RM.mesh_uv_free(mdl, resolver), resolver)
-    m, v, x, _ = rewrite_model_bytes(mdl, plan["main"], drop_tangents=True)
+    m, v, x, _ = rewrite_model_bytes(mdl, plan["main"], drop_tangents=p.drop_tangents)
     m, x, nbones = MR.apply(m, x, plan)
     return plan, m, v, x, nbones
 

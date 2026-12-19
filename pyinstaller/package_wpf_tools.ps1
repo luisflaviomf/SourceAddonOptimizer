@@ -28,10 +28,13 @@ function Get-WorkerSourceFiles {
         (Join-Path $PWD "vehicle_steer_turn_basis_fix.py"),
         (Join-Path $PWD "vtx_tristrip_optimizer.py"),
         (Join-Path $PWD "vvd_engine_exact.py"),
+        (Join-Path $PWD "tools\audio\gmoa_native.dll"),
         (Join-Path $PWD "tools\meshopt\meshopt_simplify.dll"),
+        (Join-Path $PWD "tools\models\gmos_v9_native.dll"),
         (Join-Path $PWD "tools\native\gmo_native.dll"),
         (Join-Path $PWD "tools\oxipng\oxipng.exe"),
         (Join-Path $PWD "tools\oxipng\LICENSE.oxipng.txt"),
+        (Join-Path $PWD "tools\textures\gmot_v3_native.dll"),
         (Join-Path $PWD "tools\\vtx\\meshopt_stripify.dll"),
         (Join-Path $PWD "tools\\vtx\\meshopt_vcache.dll"),
         (Join-Path $PWD "tools\\vtx\\LICENSE.meshoptimizer.txt"),
@@ -53,6 +56,8 @@ function Get-WorkerSourceFiles {
 
     Get-ChildItem -LiteralPath (Join-Path $PWD "model_screen") -File -Filter "*.py"
     Get-ChildItem -LiteralPath (Join-Path $PWD "png_lossless") -File -Filter "*.py"
+    Get-ChildItem -LiteralPath (Join-Path $PWD "audio_stream") -File |
+        Where-Object { $_.Extension -in @('.py', '.lua') }
     Get-ChildItem -LiteralPath (Join-Path $PWD "model_stream") -Recurse -File |
         Where-Object { $_.FullName -notmatch '[\\/]__pycache__[\\/]' -and $_.Extension -ne '.pyc' }
     Get-ChildItem -LiteralPath (Join-Path $PWD "texture_stream") -File |
@@ -152,6 +157,35 @@ function Assert-WorkerStarts {
     finally {
         $process.Dispose()
     }
+
+    $audioStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $audioStartInfo.FileName = $WorkerExe
+    $audioStartInfo.Arguments = "audiostream --help"
+    $audioStartInfo.UseShellExecute = $false
+    $audioStartInfo.CreateNoWindow = $true
+    $audioStartInfo.RedirectStandardOutput = $true
+    $audioStartInfo.RedirectStandardError = $true
+    $audioProcess = [System.Diagnostics.Process]::new()
+    $audioProcess.StartInfo = $audioStartInfo
+    try {
+        if (!$audioProcess.Start()) {
+            throw "Worker audiostream process could not be started: $WorkerExe"
+        }
+        $audioStdoutTask = $audioProcess.StandardOutput.ReadToEndAsync()
+        $audioStderrTask = $audioProcess.StandardError.ReadToEndAsync()
+        if (!$audioProcess.WaitForExit(30000)) {
+            $audioProcess.Kill()
+            throw "Worker audiostream --help timed out after 30 seconds: $WorkerExe"
+        }
+        $audioStdout = $audioStdoutTask.GetAwaiter().GetResult()
+        $audioStderr = $audioStderrTask.GetAwaiter().GetResult()
+        if ($audioProcess.ExitCode -ne 0 -or $audioStdout -notmatch "ultra_clean") {
+            throw "Worker audiostream --help contract failed with exit $($audioProcess.ExitCode): $audioStderr$audioStdout"
+        }
+    }
+    finally {
+        $audioProcess.Dispose()
+    }
 }
 
 function Test-WorkerRebuildNeeded {
@@ -223,9 +257,21 @@ function Assert-PackageZip {
         "CrowbarCommandLineDecomp.exe",
         "_internal/meshopt_stripify.dll",
         "_internal/meshopt_vcache.dll",
+        "_internal/meshopt_simplify.dll",
+        "_internal/gmo_native.dll",
         "_internal/LICENSE.meshoptimizer.txt",
         "_internal/oxipng.exe",
         "_internal/LICENSE.oxipng.txt",
+        "_internal/tools/audio/gmoa_native.dll",
+        "_internal/tools/models/gmos_v9_native.dll",
+        "_internal/tools/textures/gmot_v3_native.dll",
+        "_internal/audio_stream/decoder.lua",
+        "_internal/audio_stream/runtime.lua",
+        "_internal/audio_stream/server_shim.lua",
+        "_internal/model_stream/runtime.lua",
+        "_internal/model_stream/server.lua",
+        "_internal/texture_stream/decoder.lua",
+        "_internal/texture_stream/runtime.lua",
         "_internal/base_library.zip",
         "_internal/python311.dll",
         "_internal/maximum_optimizer/native/bin/win-x64/meshopt_bridge.dll",
@@ -242,6 +288,19 @@ function Assert-PackageZip {
         if (!(Test-ZipHasEntry -ZipFile $ZipFile -EntryPath $entry)) {
             throw "Package zip is missing required entry '$entry': $ZipFile"
         }
+    }
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipFile)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $ext = [System.IO.Path]::GetExtension($entry.FullName).ToLowerInvariant()
+            if ($ext -in @('.obj', '.lib', '.exp', '.pdb')) {
+                throw "Package zip unexpectedly contains build artifact '$($entry.FullName)': $ZipFile"
+            }
+        }
+    }
+    finally {
+        $archive.Dispose()
     }
 }
 

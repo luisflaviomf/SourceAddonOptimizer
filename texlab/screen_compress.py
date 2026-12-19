@@ -87,6 +87,13 @@ TEXT_NAMES = re.compile(r"badge|gauge|tacho|speedo|sign|decal|sticker|logo|emble
                         r"cockpit|dash|interior|display|radio|screen",
                         re.IGNORECASE)
 NORMAL_SUFFIX = re.compile(r"(_nm|_normal|_n|_bump|_ddn)$", re.IGNORECASE)
+# Selective resolution co-design for GMOT v3 (`stream` profile): sparse crisp gauges/badges/plates
+# whose fine text gets destroyed by 2x downscale (SSIM < 0.85) stay 1 mip sharper when <=1024px.
+CODESIGN_GAUGE_RE = re.compile(
+    r"tacho|gauge|speedo|cluster|dial|odo|digital|clock|display|dash|badge|emblem|plate|license|"
+    r"logo|sign|label|font|hud|scope|reticle",
+    re.IGNORECASE,
+)
 PROFILE_OPTIONS = {
     "strong": {"max_energy_drop": 3, "caps": {"$detail": 2}, "magnify": (96.0, 0.5, 1.5, 3), "text_cap": 1,
                "small_cap": (100 * 1024, 1)},
@@ -649,6 +656,85 @@ def _prepare_rest(tasks: list, progress: dict) -> None:
         _prepared(progress, *_prepare_one(task))
 
 
+def _apply_stream_codesign(items: list[Item]) -> int:
+    """Selective resolution co-design for GMOT v3 `stream` HQ: protect sparse high-contrast
+    gauges/badges/plates/reticles/scopes from destructive downscale (RGB or Alpha) when 1 mip higher stays <=1024px."""
+    from texture_stream.choose_v3 import _sparse_fg_mask_plane, _sparse_fg_mask_rgb
+    from texture_stream.codec_v3 import ssim_psnr_plane, ssim_psnr_rgb
+    promoted = 0
+    for item in items:
+        if item.action != "reduce" or item.drop < 1:
+            continue
+        stem = item.ref.rsplit("/", 1)[-1]
+        if NORMAL_SUFFIX.search(stem) or not CODESIGN_GAUGE_RE.search(stem):
+            continue
+        try:
+            v = read_vtf(item.path)
+        except Exception:
+            continue
+        if v.frames != 1 or v.faces != 1 or v.depth != 1:
+            continue
+        hi_drop = item.drop - 1
+        w_hi, h_hi = max(1, v.width >> hi_drop), max(1, v.height >> hi_drop)
+        if max(w_hi, h_hi) > 1024 or min(w_hi, h_hi) < 64:
+            continue
+        try:
+            H0 = decode_level(v, 0).astype(np.float32) / 255.0
+        except Exception:
+            continue
+        H = H0 if hi_drop == 0 else lanczos_down(H0, 1 << hi_drop)
+        L = lanczos_down(H, 2)
+        h_rgb = (H[..., :3] * 255.0).astype(np.float64)
+        up_rgb = np.asarray(
+            Image.fromarray(np.round(L[..., :3] * 255.0).astype(np.uint8), "RGB").resize((w_hi, h_hi), Image.BILINEAR),
+            dtype=np.float64,
+        )
+        # Sparsity guard: only promote textures with smooth/flat background regions (>=35% low-gradient pixels)
+        # so dense noisy sheets stay compact while crisp gauges/badges/plates/reticles stay razor sharp.
+        y = 0.299 * h_rgb[..., 0] + 0.587 * h_rgb[..., 1] + 0.114 * h_rgb[..., 2]
+        grad = np.abs(y[:, 1:] - y[:, :-1])
+        if float(np.mean(grad < 2.5)) < 0.35:
+            continue
+        _psnr, ssim = ssim_psnr_rgb(h_rgb, up_rgb)
+        promote = ssim < 0.85
+        if not promote:
+            fg_rgb = _sparse_fg_mask_rgb(h_rgb)
+            if fg_rgb is not None:
+                fmse = float(np.mean((h_rgb[fg_rgb] - up_rgb[fg_rgb]) ** 2))
+                fg_db = 99.0 if fmse <= 1e-12 else 10.0 * math.log10((255.0 * 255.0) / fmse)
+                if fg_db < 26.0:
+                    promote = True
+        if not promote and v.fmt in (15, 14, 0, 1, 12):
+            h_a = (H[..., 3] * 255.0).astype(np.float64)
+            if float(h_a.min()) < 254.5:
+                up_a = np.asarray(
+                    Image.fromarray(np.round(L[..., 3] * 255.0).astype(np.uint8), "L").resize((w_hi, h_hi), Image.BILINEAR),
+                    dtype=np.float64,
+                )
+                _ap, a_ssim = ssim_psnr_plane(h_a, up_a)
+                if a_ssim < 0.85:
+                    promote = True
+                else:
+                    fg_a = _sparse_fg_mask_plane(h_a)
+                    if fg_a is not None:
+                        fmse = float(np.mean((h_a[fg_a] - up_a[fg_a]) ** 2))
+                        fg_db = 99.0 if fmse <= 1e-12 else 10.0 * math.log10((255.0 * 255.0) / fmse)
+                        if fg_db < 26.0:
+                            promote = True
+        if promote:
+            item.drop = hi_drop
+            if hi_drop == 0:
+                if item.rebuild == "convert" and (v.flags & NOMIP) and v.fmt in UNCOMPRESSED:
+                    item.rebuild = ""
+                    item.out_fmt = v.fmt
+                    item.action = "keep"
+                else:
+                    item.action = "transcode" if item.out_fmt != v.fmt else "keep"
+                item.reason = "stream_codesign"
+            promoted += 1
+    return promoted
+
+
 def _stream_direct(prepared: list) -> dict:
     """{path: (PNG, format, levels dropped, kind)} for the reduced textures the stream encoder takes: in a
     stream profile they go to it straight from the reduced image. Sending them through VTFCmd first only
@@ -657,7 +743,7 @@ def _stream_direct(prepared: list) -> dict:
     smaller and 0.1 dB closer to the reduced image without it). kind: see texlab.vtf.planned_reduced_vtf.
     Left out: textures whose reduced file would not be smaller than the original (write() keeps the
     original) and the ones the stream encoder does not take (too small, wrong format)."""
-    from texture_stream.choose import eligible
+    from texture_stream.choose_v3 import eligible_v3
     out = {}
     for item, _, png in prepared:
         if isinstance(png, Path):
@@ -667,7 +753,7 @@ def _stream_direct(prepared: list) -> dict:
         else:
             continue
         planned = planned_reduced_vtf(read_vtf(item.path), item.out_fmt, item.drop, kind)
-        if len(planned) < item.before and eligible(read_vtf(planned)) is None:
+        if len(planned) < item.before and eligible_v3(read_vtf(planned)) is None:
             out[item.path] = (str(png), item.out_fmt, item.drop, kind)
     return out
 
@@ -689,6 +775,8 @@ def run(root: Path, vtfcmd: Path, profile: str = "q50", jobs: int = 4, report_pa
             from .jobs import process_pool
             pool = process_pool(jobs)
         items = plan_addon(root, profile, jobs=jobs, need_map=(method == "solver"), pool=pool)
+        if profile == "stream":
+            _apply_stream_codesign(items)
         work = [i for i in items if i.action in ("reduce", "transcode")]
         _emit("PROGRESS", "analyze", 1, 1, f"{len(work)} textures planned")
         results, again = _prepare_all(work, Path(tmp_holder.name), method, pool)

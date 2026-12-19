@@ -284,3 +284,108 @@ def test_minimal_png_writer_matches_what_the_step_reads(tmp_path):
     assert info.storage == (3, 1, True) and info.storage in png_lossless.GAME_FORMATS
     assert _pixels(tmp_path / "p1.png")[0, 0].tolist() == [255, 0, 0, 0]
     assert _pixels(tmp_path / "p1.png")[0, 1].tolist() == [0, 0, 255, 255]
+
+
+def test_quality_guarded_p256_shrinks_hud_and_falls_back_on_noisy_png(tmp_path):
+    """Opt-in --quality-guarded shrinks smooth/sparse HUD PNGs cleanly while preserving strict lossless
+    fallback on noisy textures where P256 violates the SSIM/PSNR guard."""
+    rng = np.random.default_rng(123)
+    addon = tmp_path / "guarded_addon"
+    mat = addon / "materials" / "hud"
+    mat.mkdir(parents=True)
+
+    # 1. Realistic HUD scope/reticle PNG (subtle monochrome radial glow + >256 shades + invisible RGB noise where alpha==0)
+    yy, xx = np.mgrid[0:128, 0:128]
+    dist = np.hypot(xx - 64.0, yy - 64.0)
+    mask = dist <= 45.0
+    shade = np.clip(220.0 - dist * 2.5, 40, 230).astype(np.uint8)
+    hud = np.zeros((128, 128, 4), dtype=np.uint8)
+    hud[..., 0] = np.where(mask, shade, rng.integers(0, 256, (128, 128), dtype=np.uint8))
+    hud[..., 1] = np.where(mask, np.clip(shade.astype(int) + (xx % 5), 0, 255).astype(np.uint8), rng.integers(0, 256, (128, 128), dtype=np.uint8))
+    hud[..., 2] = np.where(mask, (shade // 2).astype(np.uint8), rng.integers(0, 256, (128, 128), dtype=np.uint8))
+    hud[..., 3] = np.where(mask, 255, 0)
+    hud_p = mat / "scope_icon.png"
+    _rgba(hud_p, hud)
+
+    # 2. Pure high-entropy RGBA noise (P256 destroys SSIM -> must stay strictly lossless!)
+    noisy = rng.integers(0, 256, (96, 96, 4), dtype=np.uint8)
+    noisy[..., 3] = 255
+    noisy_p = mat / "random_noise.png"
+    _rgba(noisy_p, noisy)
+
+    # First run strict lossless baseline on a copy
+    lossless_dir = tmp_path / "lossless_copy"
+    (lossless_dir / "materials" / "hud").mkdir(parents=True)
+    _rgba(lossless_dir / "materials" / "hud" / "scope_icon.png", hud)
+    _rgba(lossless_dir / "materials" / "hud" / "random_noise.png", noisy)
+    rep_l = optimize_tree(lossless_dir, threads=2, log=lambda *a, **k: None)
+    assert rep_l["guarded_quantized"] == 0
+    assert np.array_equal(_pixels(lossless_dir / "materials" / "hud" / "scope_icon.png"), hud)
+
+    # Now run opt-in guarded_p256 via CLI --quality-guarded
+    rep_path = tmp_path / "guarded_report.json"
+    rc = cli_main([str(addon), "--quality-guarded", "--threads", "2", "--report", str(rep_path)])
+    assert rc == 0
+    rep_g = json.loads(rep_path.read_text(encoding="utf-8"))
+    assert rep_g["mode"] == "guarded_p256"
+    assert rep_g["guarded_quantized"] == 1
+    assert hud_p.stat().st_size < (lossless_dir / "materials" / "hud" / "scope_icon.png").stat().st_size
+    assert describe(hud_p).storage in png_lossless.GAME_FORMATS
+    # Noisy texture fell back to strictly lossless pixels!
+    assert np.array_equal(_pixels(noisy_p), noisy)
+
+
+def test_quality_guarded_sparse_reticle_smooth_alpha_and_no_black_halo(tmp_path):
+    """Few-color sparse reticles with smooth alpha gradients (>256 distinct RGBA values) shrink cleanly
+    via PLTE+tRNS while keeping >=45 dB visible alpha PSNR and preserving uniform transparent RGB (no black halo)."""
+    addon = tmp_path / "reticle_addon"
+    mat = addon / "materials" / "hud"
+    mat.mkdir(parents=True)
+
+    # 256x256 two-color reticle (red center dot + amber outer ring, each with smooth 1..255 alpha => ~450 RGBA
+    # values so lossless stays RGBA8888, while few-color PLTE+tRNS packs cleanly); uniform transparent RGB everywhere
+    yy, xx = np.mgrid[0:256, 0:256]
+    dist = np.hypot(xx - 128.0, yy - 128.0)
+    inner = dist < 24.0
+    ring = (dist >= 28.0) & (dist < 44.0)
+    alpha_in = np.where(inner, np.clip(255.0 * (1.0 - dist / 24.0), 1, 255), 0)
+    alpha_rg = np.where(ring, np.clip(255.0 * (1.0 - np.abs(dist - 36.0) / 8.0), 1, 255), 0)
+    alpha = np.maximum(alpha_in, alpha_rg).astype(np.uint8)
+    arr = np.zeros((256, 256, 4), dtype=np.uint8)
+    arr[..., 0], arr[..., 1], arr[..., 2] = 255, 24, 24
+    arr[ring, 0], arr[ring, 1], arr[ring, 2] = 255, 220, 40
+    arr[..., 3] = alpha
+    p = mat / "red_dot.png"
+    _rgba(p, arr)
+
+    lossless_copy = tmp_path / "lossless" / "materials" / "hud" / "red_dot.png"
+    lossless_copy.parent.mkdir(parents=True)
+    _rgba(lossless_copy, arr)
+    optimize_tree(tmp_path / "lossless", threads=1, log=lambda *a, **k: None)
+
+    rep = optimize_tree(addon, threads=1, mode="guarded_p256", log=lambda *a, **k: None)
+    assert rep["guarded_quantized"] == 1
+    assert p.stat().st_size < lossless_copy.stat().st_size
+    assert describe(p).storage == (3, 8, True)
+    out = _pixels(p)
+    vis = alpha > 0
+    mse_a = float(np.mean((arr[vis, 3].astype(np.float64) - out[vis, 3].astype(np.float64)) ** 2))
+    psnr_a = 99.0 if mse_a <= 1e-12 else 10.0 * np.log10((255.0 ** 2) / mse_a)
+    assert psnr_a >= 45.0
+    assert np.array_equal(out[vis, :3], arr[vis, :3])
+    # Transparent pixels keep the uniform red RGB (no zero-black halo under bilinear filtering)
+    assert np.all(out[~vis, 0] == 255) and np.all(out[~vis, 1] == 24) and np.all(out[~vis, 2] == 24)
+
+
+def test_quality_guarded_visible_region_guard_rejects_degraded_sparse_alpha(tmp_path):
+    """When visible pixels cover <50% of the image, _guarded_metrics enforces the PSNR floor on the
+    visible region too so empty transparent borders cannot hide severe reticle/sprite alpha loss."""
+    h, w = 128, 128
+    orig = np.zeros((h, w, 4), dtype=np.uint8)
+    orig[56:72, 56:72] = [220, 40, 40, 200]  # 1.5% visible area
+    cand = orig.copy()
+    cand[56:72, 56:72, 3] = 150              # -50 alpha error on the visible reticle!
+    _ssim, _psnr_rgb, psnr_a = png_lossless._guarded_metrics(orig, cand)
+    assert psnr_a < 20.0                     # would have been ~32 dB diluted across whole 128x128!
+
+

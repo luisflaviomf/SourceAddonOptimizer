@@ -752,6 +752,7 @@ public partial class MainWindow
     {
         _wizardSnapshot = WizardSettingsSnapshot.Capture(_context);
         _wizardSettingsApplied = true;
+        bool isAudioStream = s.IncludeWav && (s.WavOptimizationIndex == 2 || s.WavOptimizationIndex == 3);
         _context.OptimizerModeIndex = WizardProfiles.ModelsScreenModeIndex;
         _context.ModelsScreenProfileIndex = s.ModelsScreenProfileIndex;
         _context.OptimizerOverwrite = true; // the review step says the output folder is replaced
@@ -759,11 +760,12 @@ public partial class MainWindow
         _context.CompressScreenProfileIndex = s.CompressScreenProfileIndex;
         _context.CompressVTF = s.Textures;
         _context.CompressWAV = s.IncludeWav;
-        _context.CompressMP3 = false;
-        _context.CompressOGG = false;
-        // PNG: only the lossless recompression (same pixels), never the reduction of the advanced tab
+        _context.CompressMP3 = isAudioStream;
+        _context.CompressOGG = isAudioStream;
+        // PNG: worker pnglossless (strictly lossless or quality-guarded), never the reduction of the advanced tab
         _context.CompressPNG = s.Png;
         _context.CompressPngLossless = true;
+        _context.CompressPngQualityGuarded = s.Png && s.PngQualityGuarded;
         _context.CompressJPG = false;
         _context.CompressLUA = s.Lua;
         _context.WavOptimizationIndex = s.WavOptimizationIndex;
@@ -785,14 +787,14 @@ public partial class MainWindow
     private sealed record WizardSettingsSnapshot(
         int OptimizerModeIndex, int ModelsScreenProfileIndex, bool OptimizerOverwrite,
         int CompressModeIndex, int CompressScreenProfileIndex,
-        bool Vtf, bool Wav, bool Mp3, bool Ogg, bool Png, bool PngLossless, bool Jpg, bool Lua,
+        bool Vtf, bool Wav, bool Mp3, bool Ogg, bool Png, bool PngLossless, bool PngQualityGuarded, bool Jpg, bool Lua,
         int WavOptimizationIndex, int WavRateIndex, int WavChannelsIndex, int WavCodecIndex, bool AudioLoopSafe)
     {
         internal static WizardSettingsSnapshot Capture(MainWindowContext c) => new(
             c.OptimizerModeIndex, c.ModelsScreenProfileIndex, c.OptimizerOverwrite,
             c.CompressModeIndex, c.CompressScreenProfileIndex,
             c.CompressVTF, c.CompressWAV, c.CompressMP3, c.CompressOGG, c.CompressPNG, c.CompressPngLossless,
-            c.CompressJPG, c.CompressLUA,
+            c.CompressPngQualityGuarded, c.CompressJPG, c.CompressLUA,
             c.WavOptimizationIndex, c.WavRateListIndex, c.WavChannelsIndex, c.WavCodecIndex, c.AudioLoopSafe);
 
         internal void Restore(MainWindowContext c)
@@ -808,6 +810,7 @@ public partial class MainWindow
             c.CompressOGG = Ogg;
             c.CompressPNG = Png;
             c.CompressPngLossless = PngLossless;
+            c.CompressPngQualityGuarded = PngQualityGuarded;
             c.CompressJPG = Jpg;
             c.CompressLUA = Lua;
             c.WavOptimizationIndex = WavOptimizationIndex;

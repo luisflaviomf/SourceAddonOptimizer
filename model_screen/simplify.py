@@ -15,7 +15,8 @@ vertices sit on island borders. Two passes, both keeping ORIGINAL vertices (exac
 Limits: screen error (px at d units, 1080p 75 deg), normal deviation, UV deviation in texels of the
 texture the material really samples, roundness (fraction of size) and thinness (fraction of
 thickness). Two profiles: "balanced" (near-identical) and "strong" (>= 50% smaller models, small
-close-up differences; also drops the VVD tangent block). "exact" never simplifies (packaging only).
+close-up differences; keeps valid VVD tangents for Dec-2026 GMod datacache.dll compatibility).
+"exact" never simplifies (packaging only).
 """
 from __future__ import annotations
 
@@ -56,13 +57,13 @@ class Profile:
 
 PROFILES = {
     "balanced": Profile("balanced", px=2.0, normal_deg=20.0, uv_texels=1.0, rel_size=0.01),
-    "strong": Profile("strong", px=6.0, normal_deg=35.0, uv_texels=3.0, rel_size=0.012, drop_tangents=True),
+    "strong": Profile("strong", px=6.0, normal_deg=35.0, uv_texels=3.0, rel_size=0.012, drop_tangents=False),
     # Forte's limits with the remesh engine: whole-part simplification + mirror instancing
     "strong_mirror": Profile("strong_mirror", px=6.0, normal_deg=35.0, uv_texels=3.0, rel_size=0.012,
-                             drop_tangents=True, engine="remesh"),
+                             drop_tangents=False, engine="remesh"),
     # experimental: original geometry stored compressed and drawn by a Lua runtime (model_stream)
     "stream": Profile("stream", px=6.0, normal_deg=35.0, uv_texels=3.0, rel_size=0.012,
-                      drop_tangents=True, engine="stream"),
+                      drop_tangents=False, engine="stream"),
     # "Sem perda": geometry copied byte for byte; only the packaging (dx80/sw.vtx removed, VVD
     # engine-exact normals, VTX TRI_STRIP) changes the files, all identical in game
     "exact": Profile("exact", px=0.0, engine="copy"),

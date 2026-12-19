@@ -8,6 +8,8 @@ namespace GmodAddonCompressor.Systems.Tools
         {
         internal const string ToolName = "SourceAddonOptimizer";
         internal const string ToolVersion = "0.1.19";
+        internal const string FfmpegToolName = "ffmpeg";
+        internal const string FfmpegToolVersion = "2022-09-22";
         private static string? _activeToolRoot;
 
         internal static string AppDataRoot =>
@@ -24,6 +26,8 @@ namespace GmodAddonCompressor.Systems.Tools
         internal static string WorkerExePath => Path.Combine(ToolRoot, "SourceAddonOptimizerWorker.exe");
 
         internal static string CrowbarExePath => Path.Combine(ToolRoot, "CrowbarCommandLineDecomp.exe");
+
+        internal static string FfmpegExePath => Path.Combine(ToolsRoot, FfmpegToolName, FfmpegToolVersion, "ffmpeg.exe");
 
         internal static string ManifestPath => Path.Combine(
             ToolRoot,

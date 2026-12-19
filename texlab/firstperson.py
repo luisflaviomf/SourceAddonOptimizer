@@ -23,6 +23,7 @@ EYE_MIN_DISTANCE = 4.0      # aiming down sights brings the rear sight this clos
 NEAR_DISTANCE = 10.0        # attachments and parts not authored in eye space
 
 _VIEWMODEL_LUA = re.compile(r"""ViewModel\s*=\s*["']([^"']+?\.mdl)["']""", re.IGNORECASE)
+_ATT_MODEL_LUA = re.compile(r"""\bATT\s*\.\s*Model\s*=\s*["']([^"']+?\.mdl)["']""", re.IGNORECASE)
 _HANDS = re.compile(r"(^|/)(c_arms|chands|c_hands|v_hands)|/(arms|hands)/", re.IGNORECASE)
 
 
@@ -42,10 +43,15 @@ def classify(addon_root: Path) -> dict[str, str]:
                 text = f.read_text(encoding="latin-1")
             except OSError:
                 continue
-            if "ViewModel" not in text and "viewmodel" not in text.lower():
-                continue
-            for m in _VIEWMODEL_LUA.finditer(text):
-                out[m.group(1).replace("\\", "/").lower()] = "eye"
+            low = text.lower()
+            if "viewmodel" in low:
+                for m in _VIEWMODEL_LUA.finditer(text):
+                    out[m.group(1).replace("\\", "/").lower()] = "eye"
+            if "att.model" in low or "att." in low:
+                for m in _ATT_MODEL_LUA.finditer(text):
+                    rel = m.group(1).replace("\\", "/").lower()
+                    if rel not in out:
+                        out[rel] = "near"
     models = addon_root / "models"
     if models.is_dir():
         for mdl in models.rglob("*.mdl"):

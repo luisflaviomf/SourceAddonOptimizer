@@ -113,12 +113,75 @@ public sealed class WavEditCompatibilityTests
     }
 
     [Fact]
-    public void UiContext_DefaultsToManualButExposesAdaptiveProfile()
+    public void UiContext_DefaultsToManualButExposesAdaptiveAndStreamProfiles()
     {
         var context = new MainWindowContext();
 
         Assert.Equal(0, context.WavOptimizationIndex);
-        Assert.Equal(2, context.WavOptimizationList.Length);
+        Assert.Equal(4, context.WavOptimizationList.Length);
+        Assert.Contains("Manual", context.WavOptimizationList[0], StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Adaptativo", context.WavOptimizationList[1], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Stream", context.WavOptimizationList[2], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("compacto", context.WavOptimizationList[3], StringComparison.OrdinalIgnoreCase);
+        Assert.False(context.WavOptimizationIsStream);
+        Assert.Null(context.AudioStreamProfileName);
+
+        context.WavOptimizationIndex = 2;
+        Assert.True(context.WavOptimizationIsStream);
+        Assert.Equal("ultra_clean", context.AudioStreamProfileName);
+
+        context.WavOptimizationIndex = 3;
+        Assert.True(context.WavOptimizationIsStream);
+        Assert.Equal("balanced", context.AudioStreamProfileName);
+
+        Assert.False(context.CompressPngLossless);
+        Assert.False(context.CompressPngQualityGuarded);
+        Assert.False(context.CompressPngQualityGuardedEnabled);
+        context.CompressPngLossless = true;
+        Assert.True(context.CompressPngQualityGuardedEnabled);
+    }
+
+    [Fact]
+    public void AudioStreamEdit_BuildsExpectedWorkerArguments()
+    {
+        var args = AudioStreamEdit.BuildArguments(
+            @"C:\addons\lvs_cars",
+            "ultra_clean",
+            @"C:\tools\ffmpeg.exe",
+            @"C:\work\audiostream",
+            @"C:\work\audiostream\report.json");
+
+        Assert.Equal("audiostream", args[0]);
+        Assert.Equal(@"C:\addons\lvs_cars", args[1]);
+        Assert.Contains("--profile", args);
+        Assert.Equal("ultra_clean", args[args.ToList().IndexOf("--profile") + 1]);
+        Assert.Equal(@"C:\tools\ffmpeg.exe", args[args.ToList().IndexOf("--ffmpeg") + 1]);
+        Assert.Equal(@"C:\work\audiostream", args[args.ToList().IndexOf("--work") + 1]);
+        Assert.Equal(@"C:\work\audiostream\report.json", args[args.ToList().IndexOf("--report") + 1]);
+        Assert.DoesNotContain("--keep-ogg-mp3", args);
+
+        var compactArgs = AudioStreamEdit.BuildArguments(
+            @"C:\addons\lvs_cars",
+            "balanced",
+            @"C:\tools\ffmpeg.exe",
+            @"C:\work\audiostream",
+            @"C:\work\audiostream\report.json",
+            keepOggMp3: true);
+        Assert.Equal("balanced", compactArgs[compactArgs.ToList().IndexOf("--profile") + 1]);
+        Assert.Contains("--keep-ogg-mp3", compactArgs);
+    }
+
+    [Fact]
+    public void LosslessPngEdit_QualityGuardedFlagIsOptIn()
+    {
+        var losslessArgs = LosslessPngEdit.BuildArguments(
+            @"C:\addons\test", @"C:\work", @"C:\work\r.json", @"C:\work\f.txt", 4);
+        Assert.Equal("pnglossless", losslessArgs[0]);
+        Assert.DoesNotContain("--quality-guarded", losslessArgs);
+
+        var guardedArgs = LosslessPngEdit.BuildArguments(
+            @"C:\addons\test", @"C:\work", @"C:\work\r.json", @"C:\work\f.txt", 4, qualityGuarded: true);
+        Assert.Equal("pnglossless", guardedArgs[0]);
+        Assert.Contains("--quality-guarded", guardedArgs);
     }
 }

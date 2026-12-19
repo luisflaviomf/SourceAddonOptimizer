@@ -1,33 +1,36 @@
-"""Texture stream: VTFs stored as GMOT wavelet blobs, decoded by a Lua runtime in game.
+"""Texture stream: VTFs stored as GMOT v3 (8x8 Intra-DCT) blobs, decoded by a Lua runtime in game.
 
-convert() turns the DXT textures of the addon into:
-- data_static/gmot/<slug>/<i>.dat: the GMOT blob (codec.py), at the largest quantization step that keeps
-  the target PSNR (choose.py; 34 dB by default, with noise filling of the two finest levels);
-- a placeholder VTF at the original path: the texture box-filtered to <= 16 px with full mips (what the
-  game shows for the first seconds);
-- lua/autorun/!gmot_<slug>.lua: manifest (texture -> blob, materials and parameters that use it; model ->
-  textures) + the shared runtime (decoder.lua + runtime.lua). In game the runtime decodes what models,
-  materials and Lua calls need into DXT VTFs (same VRAM as before), mounts them from data/gmot and
-  points the materials at them.
-Every DXT texture is streamed. The runtime learns what is needed from the models it sees (entities, static
-props), from the material calls of Lua (wrapped) and the map; effects the engine draws by itself are
-prefetched after the map loads, the rest later in the background (classify()). Non-DXT, animated and small
-textures stay VTFs. See docs/texturas-stream-2026-11-09.md.
+convert() turns eligible textures of an addon (DXT1/DXT3/DXT5, uncompressed 8-bit, 6/7-face cubemaps,
+and multi-frame animated VTFs) into:
+- data_static/gmot/<slug>/<i>.dat (or solid per-car GMOP packs p<k>.dat): GMOT v3 blobs (codec_v3.py),
+  chosen perceptually via SSIM/PSNR/normal-angle (choose_v3.py), with exact within-addon dedup and
+  optional cross-texture affine/sparse delta coding;
+- a stripped minimal VTF 7.2 placeholder at the original path (<= 16 px with full mips for standard
+  textures, 4 px preserving faces/frames for cubemaps & animated textures);
+- lua/autorun/!gmot_<slug>.lua: manifest + shared GMOT v2/v3 LuaJIT runtime (decoder.lua + runtime.lua,
+  CORE_VERSION = 5).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 from concurrent.futures import as_completed
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
-CORE_VERSION = 3
+CORE_VERSION = 5
 DEFAULT_TARGET_DB = 34.0
 DEFAULT_FILL_LEVELS = 2
 PLACEHOLDER_SIDE = 16
 PREVIEW_SIDE = 512
+SINGLE_LEVEL_MAX = 1024
+SOLID_MAX_RAW = 512 * 1024
+SOLID_MIN_GROUP = 6
+DELTA_MIN_SIDE = 256
+DELTA_MIN_GAIN_BYTES = 2048
+DELTA_MAX_RATIO = 0.78
 BLOB_DIR = "data_static/gmot"
 
 
@@ -39,39 +42,35 @@ def runtime_path(root: Path, slug: str) -> Path:
     return Path(root) / "lua" / "autorun" / f"!gmot_{slug}.lua"
 
 
+def manifest_path(root: Path, slug: str, ext: str = ".dat") -> Path:
+    return Path(root) / BLOB_DIR / f"{slug}_manifest{ext}"
+
+
+def read_manifest(root: Path, slug: str, ext: str | None = None) -> dict:
+    """Read an addon's GMOT manifest from data_static/gmot/<slug>_manifest<ext> (LZMA or raw JSON),
+    falling back to legacy inline manifest in lua/autorun/!gmot_<slug>.lua."""
+    from .codec import unlzma
+
+    root = Path(root)
+    exts = (ext,) if ext else (".dat", ".json", ".txt")
+    for e in exts:
+        p = manifest_path(root, slug, e)
+        if p.is_file():
+            raw = p.read_bytes()
+            if raw and raw[:1] != b"{":
+                raw = unlzma(raw)
+            return json.loads(raw.decode("utf-8"))
+    lua = runtime_path(root, slug).read_text(encoding="utf-8")
+    m = re.search(r"util\.JSONToTable\(\[(=*)\[(.*?)\]\1\]\)", lua, re.S)
+    if m:
+        return json.loads(m.group(2))
+    raise FileNotFoundError(f"GMOT manifest not found for {slug} in {root}")
+
+
 def placeholder(v, rgba, side=PLACEHOLDER_SIDE) -> bytes:
-    """the texture box-filtered to <= side texels with a full mip chain, DXT5 when the source format has
-    alpha, else DXT1."""
-    import numpy as np
-
-    from texlab.vtf import write_vtf
-
-    from .codec import blocks, lua_alpha, lua_dxt1
-    img = np.asarray(rgba, np.float64)
-    while img.shape[0] > side and img.shape[1] > side:
-        img = 0.25 * (img[0::2, 0::2] + img[1::2, 0::2] + img[0::2, 1::2] + img[1::2, 1::2])
-    h0, w0 = img.shape[:2]
-    h, w = h0, w0
-    fmt = 15 if v.fmt in (15, 14, 0, 1, 12) else 13
-    levels = []
-    while True:
-        cb = lua_dxt1(blocks(img[..., :3], w, h))
-        if fmt == 15:
-            ab = lua_alpha(blocks(img[..., 3:4], w, h)[..., 0])
-            levels.append(np.concatenate([ab, cb], 1).tobytes())
-        else:
-            levels.append(cb.tobytes())
-        if w == 1 and h == 1:
-            break
-        if w > 1 and h > 1:
-            img = 0.25 * (img[0::2, 0::2] + img[1::2, 0::2] + img[0::2, 1::2] + img[1::2, 1::2])
-        elif h > 1:
-            img = 0.5 * (img[0::2] + img[1::2])
-        else:
-            img = 0.5 * (img[:, 0::2] + img[:, 1::2])
-        w, h = max(1, w // 2), max(1, h // 2)
-    flags = v.flags & ~0x100
-    return write_vtf(v, fmt, w0, h0, levels, flags=flags if fmt == 15 else flags & ~0x2000)
+    """Stripped minimal VTF 7.2 placeholder (<= side texels, full mip chain; 4 px for multi-slice)."""
+    from .codec_v3 import placeholder_v3
+    return placeholder_v3(v, rgba, side=side)
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -82,8 +81,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 
 def encode_one(task) -> dict:
-    """worker process: choose + encode one VTF; writes the blob to a temporary file next to its final
-    place. The caller replaces the VTF with the placeholder once it numbered the blob."""
+    """worker process: choose + encode one VTF to GMOT v3; writes blob to tmp_blob."""
     try:
         return _encode_one(*task)
     except Exception as e:  # one bad file keeps its VTF, the rest goes on
@@ -95,46 +93,239 @@ def direct_key(path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
-def _encode_one(path, use, target, fill, tmp_blob, direct=None) -> dict:
+def _luma_thumb16(rgba) -> bytes:
+    """16x16 zero-mean unit-norm luma fingerprint (float32[256] bytes) for fast cross-texture matching."""
+    import numpy as np
+    from PIL import Image
+    rgb = rgba[..., :3]
+    y = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32)
+    t = np.asarray(Image.fromarray(y, "F").resize((16, 16), Image.BILINEAR), dtype=np.float32).ravel()
+    t = t - float(t.mean())
+    nrm = float(np.linalg.norm(t))
+    if nrm > 1e-4:
+        t = t / nrm
+    return t.tobytes()
+
+
+def _load_rgba_for_vtf(path: str, direct=None, check_eligible=False):
+    """Load VTF header, effective original byte size, and RGBA (single array or list of slices).
+    When `check_eligible=True`, checks `eligible_v3(v)` before decoding pixel data so unsupported
+    VTF formats (e.g. RGBA16161616F, ARGB8888) return a clean skip reason without decode errors."""
+    import numpy as np
     from texlab.vtf import decode_level, read_vtf
 
-    from .choose import choose, eligible
-    from .codec import encode
     p = Path(path)
     size = p.stat().st_size
-    try:
-        v = read_vtf(p)
-    except Exception:
-        return {"path": path, "keep": "unreadable"}
+    v = read_vtf(p)
     if direct is not None:
-        # The texture engine planned this texture reduced and hands over the reduced image itself (see
-        # convert): the header and the size to beat are those of the file it was going to write.
+        from PIL import Image
         from texlab.vtf import planned_reduced_vtf
         png, out_fmt, drop, kind = direct
         planned = planned_reduced_vtf(v, out_fmt, drop, kind)
         v, size = read_vtf(planned), len(planned)
-    why = eligible(v)
-    if why:
-        return {"path": path, "keep": why}
-    if direct is not None:
-        import numpy as np
-        from PIL import Image
+        if check_eligible:
+            from .choose_v3 import eligible_v3
+            why = eligible_v3(v)
+            if why:
+                return v, size, None, why
         rgba = np.asarray(Image.open(png).convert("RGBA")).astype("float64")
         if rgba.shape[:2] != (v.height, v.width):
             raise ValueError("the reduced image does not have the planned size")
+        return (v, size, rgba, None) if check_eligible else (v, size, rgba)
+    if check_eligible:
+        from .choose_v3 import eligible_v3
+        why = eligible_v3(v)
+        if why:
+            return v, size, None, why
+    if v.frames * v.faces > 1:
+        slices = [
+            decode_level(v, 0, frame=fr, face=fc).astype("float64")
+            for fr in range(v.frames)
+            for fc in range(v.faces)
+        ]
+        return (v, size, slices, None) if check_eligible else (v, size, slices)
+    rgba = decode_level(v, 0).astype("float64")
+    return (v, size, rgba, None) if check_eligible else (v, size, rgba)
+
+
+def _encode_one(path, use, target, fill, tmp_blob, direct=None) -> dict:
+    from .choose_v3 import choose_v3
+    from .codec_v3 import encode_multi_v3, encode_v3, placeholder_v3
+
+    p = Path(path)
+    try:
+        v, size, rgba, why = _load_rgba_for_vtf(path, direct=direct, check_eligible=True)
+    except ValueError as exc:
+        return {"path": path, "keep": f"error: ValueError: {exc}"[:200]}
+    except Exception:
+        return {"path": path, "keep": "unreadable"}
+
+    if why:
+        return {"path": path, "keep": why}
+
+    multi = isinstance(rgba, list)
+    c = choose_v3(v, rgba, use, target, path_hint=p.name)
+    if multi:
+        data = encode_multi_v3(
+            v, rgba,
+            mode=c["mode"], sub_c=c["sub_c"], keep_alpha=c["alpha"],
+            step=c["step"], chroma_step=c["chroma_step"], alpha_step=c["alpha_step"],
+        )
     else:
-        rgba = decode_level(v, 0).astype("float64")
-    transforms = []
-    c = choose(v, rgba, use, target, transforms)
-    data = encode(v, rgba, c["step"], alpha_step=c["alpha_step"], chroma_drop=c["drop"], normal=c["normal"],
-                  keep_alpha=c["alpha"], fill_levels=fill, preview_side=PREVIEW_SIDE, transforms=transforms)
-    ph = placeholder(v, rgba)
+        data, _rec = encode_v3(
+            v, rgba,
+            mode=c["mode"], sub_c=c["sub_c"], keep_alpha=c["alpha"],
+            step=c["step"], chroma_step=c["chroma_step"], alpha_step=c["alpha_step"],
+            preview_side=SINGLE_LEVEL_MAX,
+        )
+    ph = placeholder_v3(v, rgba)
     if len(data) + len(ph) >= size:
         return {"path": path, "keep": "no_gain"}
     _write_atomic(Path(tmp_blob), data)
-    return {"path": path, "blob": len(data), "sha1": hashlib.sha1(data).digest(), "placeholder": ph, "before": size,
-            "side": max(v.width, v.height),
-            **{k: c[k] for k in ("normal", "alpha", "step", "drop", "alpha_step", "rgb_db", "alpha_db")}}
+
+    thumb = None
+    if not multi and DELTA_MIN_SIDE <= max(v.width, v.height) <= SINGLE_LEVEL_MAX and min(v.width, v.height) >= 64:
+        thumb = _luma_thumb16(rgba)
+
+    return {
+        "path": path,
+        "blob": len(data),
+        "nchunks": data[5],
+        "sha1": hashlib.sha1(data).digest(),
+        "placeholder": ph,
+        "before": size,
+        "w": v.width,
+        "h": v.height,
+        "side": max(v.width, v.height),
+        "multi": multi,
+        "mode": c["mode"],
+        "sub_c": c["sub_c"],
+        "chroma_step": c["chroma_step"],
+        "thumb": thumb,
+        "direct": direct,
+        "tmp_blob": tmp_blob,
+        "target": target,
+        **{k: c[k] for k in ("normal", "alpha", "step", "drop", "alpha_step", "rgb_db", "alpha_db", "ssim")},
+    }
+
+
+def _try_delta_one(task) -> dict | None:
+    """Worker task: attempt cross-texture affine + sparse residual delta encoding for (target, base)."""
+    tgt_ref, base_ref, tgt_info, base_blob_path = task
+    try:
+        import numpy as np
+        from .codec_v3 import (MODE_FULLOCT, MODE_GRAY, MODE_HEMIOCT, decode_planes_v3,
+                               encode_delta_v3, normal_error, planes_to_rgb, ssim_psnr_plane, ssim_psnr_rgb)
+
+        base_blob = Path(base_blob_path).read_bytes()
+        base_slices, _meta = decode_planes_v3(base_blob, preview=False)
+        base_planes = base_slices[0]
+
+        v_tgt, _sz, rgba_tgt = _load_rgba_for_vtf(tgt_info["path"], direct=tgt_info["direct"])
+        if isinstance(rgba_tgt, list):
+            return None
+        delta_blob, rec_planes = encode_delta_v3(
+            v_tgt, rgba_tgt, base_planes,
+            mode=tgt_info["mode"], sub_c=tgt_info["sub_c"], keep_alpha=tgt_info["alpha"],
+            step=tgt_info["step"], chroma_step=tgt_info["chroma_step"], alpha_step=tgt_info["alpha_step"],
+        )
+        old_len = tgt_info["blob"]
+        if len(delta_blob) > int(old_len * DELTA_MAX_RATIO) or (old_len - len(delta_blob)) < DELTA_MIN_GAIN_BYTES:
+            return None
+
+        # Verify delta reconstruction matches quality floor!
+        mode = tgt_info["mode"]
+        rgb_ref = rgba_tgt[..., :3]
+        if mode in (MODE_HEMIOCT, MODE_FULLOCT):
+            from .codec import unit_normals_numpy
+            p_db, _deg = normal_error(unit_normals_numpy(rgb_ref), rec_planes[0], rec_planes[1],
+                                      full_oct=(mode == MODE_FULLOCT))
+            if p_db < tgt_info["rgb_db"] - 1.0:
+                return None
+        elif mode == MODE_GRAY:
+            y_ref = 0.299 * rgb_ref[..., 0] + 0.587 * rgb_ref[..., 1] + 0.114 * rgb_ref[..., 2]
+            p_db, ss = ssim_psnr_plane(y_ref, np.clip(rec_planes[0] + 128.0, 0.0, 255.0))
+            if p_db < tgt_info["rgb_db"] - 1.0 or (tgt_info["ssim"] is not None and ss < tgt_info["ssim"] - 0.008):
+                return None
+        else:
+            rec_rgb = planes_to_rgb(rec_planes, mode)
+            p_db, ss = ssim_psnr_rgb(rgb_ref, rec_rgb)
+            if p_db < tgt_info["rgb_db"] - 1.0 or (tgt_info["ssim"] is not None and ss < tgt_info["ssim"] - 0.008):
+                return None
+
+        _write_atomic(Path(tgt_info["tmp_blob"]), delta_blob)
+        return {
+            "tgt_ref": tgt_ref,
+            "base_ref": base_ref,
+            "blob": len(delta_blob),
+            "sha1": hashlib.sha1(delta_blob).digest(),
+        }
+    except Exception:
+        return None
+
+
+def _select_delta_pairs(streamed_refs: list[str], results: dict) -> list[tuple[str, str]]:
+    """Fast O(N) within-group cosine-similarity pairing for cross-texture affine delta candidates."""
+    import numpy as np
+
+    groups: dict[tuple, list[str]] = {}
+    seen_sha: set[bytes] = set()
+    for ref in streamed_refs:
+        r = results[ref]
+        if r.get("thumb") is None or r.get("multi") or r.get("nchunks", 1) != 1:
+            continue
+        if r["sha1"] in seen_sha:
+            continue  # exact duplicate handled by dedup directly!
+        seen_sha.add(r["sha1"])
+        key = (r["w"], r["h"], r["mode"], r["alpha"], r["sub_c"])
+        groups.setdefault(key, []).append(ref)
+
+    def folder_of(ref: str) -> str:
+        return ref.rsplit("/", 1)[0] if "/" in ref else ""
+
+    locked_bases: set[str] = set()
+    chosen_targets: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+
+    for _key, refs in groups.items():
+        if len(refs) < 2:
+            continue
+        # Sort descending by blob size so largest targets get matched cleanly
+        refs.sort(key=lambda x: (-results[x]["blob"], x))
+        mat = np.stack([np.frombuffer(results[x]["thumb"], dtype=np.float32) for x in refs], axis=0)
+        sim = np.abs(mat @ mat.T)
+        np.fill_diagonal(sim, -1.0)
+        folders = [folder_of(x) for x in refs]
+
+        for i, tgt in enumerate(refs):
+            if tgt in locked_bases or tgt in chosen_targets:
+                continue
+            if results[tgt]["blob"] < DELTA_MIN_GAIN_BYTES * 2:
+                continue
+            row = sim[i]
+            # Find highest-similarity valid base (preferring same folder)
+            best_j = -1
+            best_score = 0.0
+            for j in range(len(refs)):
+                if j == i:
+                    continue
+                cand = refs[j]
+                if cand in chosen_targets:
+                    continue  # no depth-2 chains!
+                same_dir = (folders[i] == folders[j])
+                thr = 0.72 if same_dir else 0.88
+                sc = float(row[j])
+                if sc >= thr:
+                    adj = sc + (0.08 if same_dir else 0.0)
+                    if adj > best_score:
+                        best_score = adj
+                        best_j = j
+            if best_j >= 0:
+                base = refs[best_j]
+                locked_bases.add(base)
+                chosen_targets.add(tgt)
+                pairs.append((tgt, base))
+    return pairs
 
 
 def _model_textures(mdl: Path, resolver) -> set[str]:
@@ -151,11 +342,7 @@ def _model_textures(mdl: Path, resolver) -> set[str]:
     return out
 
 
-# How the runtime finds out a texture is needed (manifest field 5). 0: a model of this addon or a neighbour
-# draws it (seen on entities, static props, Lua model calls); 1: an effect the engine draws by itself
-# (particles, sprites, decals: no Lua call to see), prefetched a few seconds after the map loads;
-# 2: named in Lua text (camos, stickers, menus: the material calls the runtime wraps see it); 3: anything
-# else. 2 and 3 are prefetched later in the background as a safety net (gmot_prefetch).
+# How the runtime finds out a texture is needed (manifest field 5).
 CLASS_MODEL, CLASS_EFFECT, CLASS_LUA, CLASS_OTHER = 0, 1, 2, 3
 EFFECT_DIRS = ("effects/", "particle/", "particles/", "sprites/", "decals/", "overlays/", "trails/", "fx/")
 EFFECT_SHADERS = {"sprite", "spritecard", "splinecard", "splinerope", "unlittwotexture", "refract", "cable"}
@@ -192,16 +379,13 @@ def classify(ours, reached, refs, shaders, roots) -> dict:
 
 
 def auto_jobs(minimum: int = 1) -> int:
-    """worker processes for the encoder: every logical CPU but two, as long as each can have ~0.8 GB of free
-    memory (a 2048 texture peaks around 0.6 GB); never fewer than `minimum`."""
+    """worker processes for the encoder."""
     from texlab.jobs import auto_jobs as shared
     return shared(0.8, minimum)
 
 
 def _run_tasks(tasks, order, jobs, root, emit) -> dict:
-    """encode_one over the tasks in worker processes. A worker that dies (out of memory on a huge texture...)
-    breaks the pool: what did not finish is done again one at a time in a fresh pool, so one bad file keeps
-    its VTF instead of failing the whole addon."""
+    """encode_one over the tasks in worker processes."""
     from concurrent.futures.process import BrokenProcessPool
 
     from texlab.jobs import process_pool
@@ -229,7 +413,6 @@ def _run_tasks(tasks, order, jobs, root, emit) -> dict:
         if not todo or not broken:
             break
         if workers == 1:
-            # one worker runs the tasks in order: the first unfinished one killed it; it stays a VTF
             k = todo.pop(0)
             results[order[k]] = {"path": tasks[k][0], "keep": "error: worker died"}
             done += 1
@@ -237,41 +420,95 @@ def _run_tasks(tasks, order, jobs, root, emit) -> dict:
     return results
 
 
-def compose_runtime(manifest: dict) -> str:
-    """the addon's autorun file: manifest + shared runtime (loaded once, newest core wins)."""
-    payload = json.dumps(manifest, separators=(",", ":"), sort_keys=True)
-    level = "=="
-    while f"]{level}]" in payload:
-        level += "="
+def compose_runtime(manifest: dict | None = None, *, manifest_path: str | None = None) -> str:
+    """The addon's autorun file: manifest loader + shared runtime (loaded once, newest core wins).
+    When `manifest_path` is provided, the JSON/LZMA manifest is loaded from `data_static/gmot/` via
+    `file.Read(..., "GAME")` so `!gmot_<slug>.lua` stays ~31 KiB LZMA — well under GMod's 64 KiB
+    `AddCSLuaFile` dedicated-server limit regardless of addon size."""
     decoder = (PACKAGE / "decoder.lua").read_text(encoding="utf-8")
     runtime = (PACKAGE / "runtime.lua").read_text(encoding="utf-8")
+    if manifest_path:
+        mp = manifest_path.replace("\\", "/").replace('"', '\\"')
+        loader = (
+            "local MANIFEST\n"
+            "do\n"
+            f'    local _raw = file.Read("{mp}", "GAME")\n'
+            '    if _raw and _raw ~= "" then\n'
+            "        if string.byte(_raw, 1) ~= 123 then _raw = util.Decompress(_raw) end\n"
+            '        if _raw and _raw ~= "" then MANIFEST = util.JSONToTable(_raw) end\n'
+            "    end\n"
+            f'    if not MANIFEST then print("[GMOT] missing manifest: {mp}") end\n'
+            "end\n"
+        )
+    else:
+        payload = json.dumps(manifest or {}, separators=(",", ":"), sort_keys=True)
+        level = "=="
+        while f"]{level}]" in payload:
+            level += "="
+        loader = f"local MANIFEST = util.JSONToTable([{level}[{payload}]{level}])\n"
     return ("-- Texture stream of this addon (GMod Addon Optimizer): textures decoded in game, see the runtime below.\n"
             "if SERVER then AddCSLuaFile() return end\n"
-            f"local MANIFEST = util.JSONToTable([{level}[{payload}]{level}])\n"
+            f"{loader}"
             f"if (GMOT and GMOT.CORE or 0) < {CORE_VERSION} then\n"
             f"{decoder}\n{runtime}\nGMOT.CORE = {CORE_VERSION}\nend\n"
             "GMOT.Register(MANIFEST)\n")
 
 
-def convert(root: Path, jobs: int = 4, target: float = DEFAULT_TARGET_DB, fill: int = DEFAULT_FILL_LEVELS,
-            siblings: list[Path] | None = None, emit=None, direct: dict | None = None) -> dict:
-    """Stream the textures of the addon folder `root` in place. Returns a summary (sizes, counts, rows).
-    direct: {VTF path: (PNG of the reduced image, DXT format, levels dropped, kind)} for textures
-    the texture engine reduced but did not write: the file on disk is still the original and the blob is
-    coded from the PNG, with the header of the reduced file (texlab.vtf.planned_reduced_vtf). The ones that
-    stay a VTF after all come back in summary["direct_kept"] for the caller to write the regular way."""
+def _folder_group(ref: str) -> str:
+    """Exact parent directory for tight per-car / per-weapon GMOP solid pack locality."""
+    return ref.rsplit("/", 1)[0] if "/" in ref else ""
+
+
+def _order_delta_adjacent(members: list[str], delta_dep: dict[str, str]) -> list[str]:
+    """Place delta targets right after their same-group base so they land in the same GMOP pack."""
+    mset = set(members)
+    children: dict[str, list[str]] = {}
+    deferred: set[str] = set()
+    for m in members:
+        b = delta_dep.get(m)
+        if b and b in mset and b != m:
+            children.setdefault(b, []).append(m)
+            deferred.add(m)
+    out: list[str] = []
+    for m in members:
+        if m in deferred:
+            continue
+        out.append(m)
+        if m in children:
+            out.extend(children[m])
+    return out
+
+
+def convert(
+    root: Path,
+    jobs: int = 4,
+    target: float = DEFAULT_TARGET_DB,
+    fill: int = DEFAULT_FILL_LEVELS,
+    siblings: list[Path] | None = None,
+    emit=None,
+    direct: dict | None = None,
+    *,
+    solid_min_group: int = SOLID_MIN_GROUP,
+    enable_delta: bool = True,
+) -> dict:
+    """Stream the textures of the addon folder `root` in place using GMOT v3."""
     from texlab.density import sibling_roots
     from texlab.materials import MaterialResolver
+    from texlab.packing import stream_extension
 
     from .choose import alpha_uses, read_vmts
-    from texlab.packing import stream_extension
+    from .codec_v3 import pack_solid_gmop, strip_blob_to_raw
+
     root = Path(root)
     emit = emit or (lambda *a: None)
     slug = slug_for(root.name)
-    # a file type the addon's own addon.json "ignore" list keeps in the published package
     ext, packed = stream_extension(str(root), BLOB_DIR)
-    summary = {"slug": slug, "target_db": target, "fill_levels": fill, "streamed": 0, "before": 0, "blobs": 0,
-               "placeholders": 0, "runtime": 0, "kept": {}, "rows": []}
+    summary = {
+        "slug": slug, "version": 3, "target_db": target, "fill_levels": fill,
+        "streamed": 0, "before": 0, "blobs": 0, "placeholders": 0, "runtime": 0,
+        "dedup_saved": 0, "delta_count": 0, "delta_saved": 0, "solid_packs": 0, "solid_saved": 0,
+        "kept": {}, "rows": [],
+    }
     mat_dir = root / "materials"
     if (root / BLOB_DIR).exists() or not mat_dir.is_dir():
         summary["skipped"] = "already streamed" if (root / BLOB_DIR).exists() else "no materials"
@@ -285,17 +522,14 @@ def convert(root: Path, jobs: int = 4, target: float = DEFAULT_TARGET_DB, fill: 
     ours = {}
     for p in sorted(mat_dir.rglob("*.vtf")):
         ours[p.relative_to(mat_dir).as_posix().lower()[:-4]] = p
-    # textures a map of this addon draws at their pixel size stay VTF: the 16 px placeholder would set the
-    # world's texture coordinates when the map loads, and swapping the texture later does not move them
+
     from texlab.size_bound import size_bound_refs
     bound = size_bound_refs(root) & ours.keys()
     for ref in bound:
         del ours[ref]
     if bound:
         summary["kept"]["size_bound"] = len(bound)
-    # materials (this addon's and its neighbours') -> parameters that name one of our textures: every value
-    # of the VMT that names one, whatever the parameter (the runtime only acts where the game really holds
-    # that texture under that parameter)
+
     refs = {}
     for vref, _sh, params in vmts:
         m = resolver.material(vref)
@@ -304,7 +538,7 @@ def convert(root: Path, jobs: int = 4, target: float = DEFAULT_TARGET_DB, fill: 
                 refs.setdefault(tref, [])
                 if (vref, param) not in refs[tref]:
                     refs[tref].append((vref, param))
-    # models that draw them: this addon's own and the neighbours' (with their own materials first)
+
     model_tex = {}
     for mdl in sorted((root / "models").rglob("*.mdl")) if (root / "models").is_dir() else []:
         t = _model_textures(mdl, resolver) & ours.keys()
@@ -319,71 +553,231 @@ def convert(root: Path, jobs: int = 4, target: float = DEFAULT_TARGET_DB, fill: 
                 model_tex[key] = model_tex.get(key, set()) | t
     reached = set().union(*model_tex.values()) if model_tex else set()
     classes = classify(ours, reached, refs, {vref: sh for vref, sh, _p in vmts}, roots)
+
     order = sorted(ours)
     tmp_dir = root / BLOB_DIR / ("tmp_" + slug)
     direct = {direct_key(p): d for p, d in (direct or {}).items()}
-    tasks = [(str(ours[ref]), uses.get(ref), target, fill, str(tmp_dir / f"{k}.tmp"), direct.get(direct_key(ours[ref])))
-             for k, ref in enumerate(order)]
+    tasks = [
+        (str(ours[ref]), uses.get(ref), target, fill, str(tmp_dir / f"{k}.tmp"), direct.get(direct_key(ours[ref])))
+        for k, ref in enumerate(order)
+    ]
     results = _run_tasks(tasks, order, jobs, root, emit)
     summary["direct"] = sum(1 for t in tasks if t[5] is not None)
-    summary["direct_kept"] = [tasks[k][0] for k, ref in enumerate(order)
-                              if tasks[k][5] is not None and "keep" in results[ref]]
-    # the slug also carries the content: two different addons whose folders have the same name never share
-    # data_static/gmot/<slug>/ or materials/gmot/<slug>/ (the game would serve one addon's files to the other)
-    # (the hash of each blob comes from the process that wrote it: opening a thousand files that were just
-    # written, only to hash them, cost 10 s on a large addon, most of it the antivirus looking at each)
-    content = hashlib.sha1()
-    for k, ref in enumerate(order):
-        if "keep" not in results[ref]:
-            content.update(ref.encode("utf-8") + b"\0" + results[ref].pop("sha1"))
-    slug = slug[:5] + content.hexdigest()[:7]
-    summary["slug"] = slug
-    summary["blob_ext"], summary["packed"] = ext, packed
-    blob_dir = root / BLOB_DIR / slug
-    blob_dir.mkdir(parents=True, exist_ok=True)
-    index = {}
-    tex = []
-    for k, ref in enumerate(order):
+    summary["direct_kept"] = [
+        tasks[k][0] for k, ref in enumerate(order)
+        if tasks[k][5] is not None and "keep" in results[ref]
+    ]
+
+    streamed_refs = [ref for ref in order if "keep" not in results[ref]]
+
+    for ref in order:
         r = results[ref]
         if "keep" in r:
             summary["kept"][r["keep"]] = summary["kept"].get(r["keep"], 0) + 1
-            continue
-        i = len(tex) + 1
+
+    if not streamed_refs:
+        if tmp_dir.is_dir():
+            for leftover in tmp_dir.glob("*"):
+                leftover.unlink()
+            tmp_dir.rmdir()
+        return summary
+
+    # Pass 2A: Exact within-addon dedup FIRST (identical blobs share one owner before delta & solid pack)
+    index: dict[str, int] = {}
+    sha_to_owner: dict[bytes, str] = {}
+    owner_of: dict[str, str] = {}
+    unique_owners: list[str] = []
+    for ref in streamed_refs:
+        i = len(index) + 1
         index[ref] = i
-        os.replace(tmp_dir / f"{k}.tmp", blob_dir / f"{i}{ext}")
+        sh = results[ref]["sha1"]
+        if sh in sha_to_owner:
+            owner_of[ref] = sha_to_owner[sh]
+            summary["dedup_saved"] += results[ref]["blob"]
+        else:
+            sha_to_owner[sh] = ref
+            owner_of[ref] = ref
+            unique_owners.append(ref)
+
+    # Pass 2B: Cross-texture affine + sparse residual delta coding on unique owners
+    delta_dep: dict[str, str] = {}
+    if enable_delta and len(unique_owners) >= 2:
+        pairs = _select_delta_pairs(unique_owners, results)
+        if pairs:
+            dt_tasks = [
+                (tgt, base, results[tgt], results[base]["tmp_blob"])
+                for tgt, base in pairs
+            ]
+            if jobs > 1 and len(dt_tasks) > 1:
+                from texlab.jobs import process_pool
+                with process_pool(min(jobs, len(dt_tasks))) as ex:
+                    dres = list(ex.map(_try_delta_one, dt_tasks))
+            else:
+                dres = [_try_delta_one(t) for t in dt_tasks]
+            for dr in dres:
+                if dr is not None:
+                    tr = dr["tgt_ref"]
+                    saved = results[tr]["blob"] - dr["blob"]
+                    results[tr]["blob"] = dr["blob"]
+                    results[tr]["sha1"] = dr["sha1"]
+                    delta_dep[tr] = dr["base_ref"]
+                    summary["delta_count"] += 1
+                    summary["delta_saved"] += saved
+
+    # Deterministic content-based slug (using final owner sha1 for every streamed ref)
+    content = hashlib.sha1()
+    for ref in streamed_refs:
+        content.update(ref.encode("utf-8") + b"\0" + results[owner_of[ref]]["sha1"])
+    slug = slug[:5] + content.hexdigest()[:7]
+    summary["slug"] = slug
+    summary["blob_ext"], summary["packed"] = ext, packed
+
+    blob_dir = root / BLOB_DIR / slug
+    blob_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pass 3: Solid per-car / per-weapon LZMA packing (GMOP v1) for eligible groups of single-chunk blobs
+    owner_blob_rel: dict[str, str] = {}
+    owner_slice: dict[str, list[int]] = {}
+    physical_bytes = 0
+
+    if solid_min_group > 0 and len(unique_owners) >= solid_min_group:
+        # Map textures owned by a single .mdl to that model so flat shared folders
+        # (e.g. models/vehicles/ with 10 cars in one dir) keep each car's textures contiguous.
+        tex_mdls: dict[str, list[str]] = {}
+        for mdl_name, tset in sorted(model_tex.items()):
+            for tref in tset:
+                tex_mdls.setdefault(tref, []).append(mdl_name)
+        single_mdl = {tref: mdls[0] for tref, mdls in tex_mdls.items() if len(mdls) == 1}
+
+        by_folder: dict[tuple[int, str], list[str]] = {}
+        for owner in unique_owners:
+            r = results[owner]
+            if r.get("nchunks", 1) == 1:
+                by_folder.setdefault((classes[owner], _folder_group(owner)), []).append(owner)
+
+        pack_groups: list[list[str]] = []
+        leftover_by_cls: dict[int, list[str]] = {}
+        for (cls_id, _fg), members in sorted(by_folder.items()):
+            members.sort(key=lambda o: (single_mdl.get(o, ""), o))
+            ordered = _order_delta_adjacent(members, delta_dep)
+            if len(ordered) >= solid_min_group:
+                pack_groups.append(ordered)
+            else:
+                leftover_by_cls.setdefault(cls_id, []).extend(ordered)
+        for _cls_id, members in sorted(leftover_by_cls.items()):
+            if len(members) >= solid_min_group:
+                pack_groups.append(_order_delta_adjacent(members, delta_dep))
+
+        pack_num = 0
+        for group in pack_groups:
+            # Partition into <= SOLID_MAX_RAW uncompressed blocks
+            cur_owners: list[str] = []
+            cur_raws: list[bytes] = []
+            cur_raw_sz = 0
+            cur_iso_sz = 0
+
+            def flush_group():
+                nonlocal pack_num, physical_bytes, cur_owners, cur_raws, cur_raw_sz, cur_iso_sz
+                if len(cur_owners) >= 2:
+                    pack_bytes, slices = pack_solid_gmop(cur_raws)
+                    if len(pack_bytes) < cur_iso_sz:
+                        pack_num += 1
+                        rel_p = f"{BLOB_DIR}/{slug}/p{pack_num}{ext}"
+                        _write_atomic(blob_dir / f"p{pack_num}{ext}", pack_bytes)
+                        physical_bytes += len(pack_bytes)
+                        summary["solid_packs"] += 1
+                        summary["solid_saved"] += cur_iso_sz - len(pack_bytes)
+                        for ow, (off, ln) in zip(cur_owners, slices):
+                            owner_blob_rel[ow] = rel_p
+                            owner_slice[ow] = [off, ln]
+                cur_owners, cur_raws, cur_raw_sz, cur_iso_sz = [], [], 0, 0
+
+            for ow in group:
+                iso_bytes = Path(results[ow]["tmp_blob"]).read_bytes()
+                raw_b = strip_blob_to_raw(iso_bytes)
+                if cur_owners and (cur_raw_sz + len(raw_b) > SOLID_MAX_RAW):
+                    flush_group()
+                if len(raw_b) > SOLID_MAX_RAW:
+                    continue  # leave huge standalone blob uncompressed-grouped outside solid pack
+                cur_owners.append(ow)
+                cur_raws.append(raw_b)
+                cur_raw_sz += len(raw_b)
+                cur_iso_sz += len(iso_bytes)
+            flush_group()
+
+    # Write remaining standalone unique blobs
+    for ow in unique_owners:
+        if ow not in owner_blob_rel:
+            i = index[ow]
+            dest = blob_dir / f"{i}{ext}"
+            os.replace(results[ow]["tmp_blob"], dest)
+            owner_blob_rel[ow] = f"{BLOB_DIR}/{slug}/{i}{ext}"
+            physical_bytes += dest.stat().st_size
+
+    # Write placeholders & assemble manifest
+    tex = []
+    slices_man: dict[str, list[int]] = {}
+    deps_man: dict[str, int] = {}
+    for ref in streamed_refs:
+        r = results[ref]
+        i = index[ref]
+        ow = owner_of[ref]
         _write_atomic(ours[ref], r.pop("placeholder"))
         ph = ours[ref].stat().st_size
         flat = [x for pair in refs.get(ref, []) for x in pair]
-        tex.append([f"{BLOB_DIR}/{slug}/{i}{ext}", ref, r["side"], flat, classes[ref]])
+        # Multi-slice textures always decode at full res (no _p preview)
+        side_man = min(r["side"], PREVIEW_SIDE) if r.get("multi") else r["side"]
+        tex.append([owner_blob_rel[ow], ref, side_man, flat, classes[ref]])
+        if ow in owner_slice:
+            slices_man[str(i)] = owner_slice[ow]
+        if ow in delta_dep:
+            deps_man[str(i)] = index[delta_dep[ow]]
         summary["streamed"] += 1
         summary["before"] += r["before"]
-        summary["blobs"] += r["blob"]
         summary["placeholders"] += ph
-        summary["rows"].append({"path": ours[ref].relative_to(root).as_posix(), "i": i, "class": classes[ref],
-                                "before": r["before"],
-                                "blob": r["blob"], "placeholder": ph,
-                                **{k2: r[k2] for k2 in ("normal", "alpha", "step", "drop", "alpha_step", "rgb_db", "alpha_db")}})
+        summary["rows"].append({
+            "path": ours[ref].relative_to(root).as_posix(),
+            "i": i,
+            "class": classes[ref],
+            "before": r["before"],
+            "blob": results[ow]["blob"],
+            "placeholder": ph,
+            "mode": r["mode"],
+            "delta": ow in delta_dep,
+            "solid": ow in owner_slice,
+            "dedup": ow != ref,
+            **{k2: r[k2] for k2 in ("normal", "alpha", "step", "drop", "alpha_step", "rgb_db", "alpha_db", "ssim")},
+        })
+    summary["blobs"] = physical_bytes
+
     if tmp_dir.is_dir():
         for leftover in tmp_dir.glob("*"):
             leftover.unlink()
         tmp_dir.rmdir()
-    if not tex:
-        for d in (blob_dir, blob_dir.parent, blob_dir.parent.parent):
-            try:
-                d.rmdir()
-            except OSError:
-                pass
-        return summary
+
     models = {}
     for model, t in sorted(model_tex.items()):
         ids = sorted(index[x] for x in t if x in index)
         if ids:
             models[model] = ids
-    manifest = {"slug": slug, "tex": tex, "models": models}
+    manifest: dict = {"slug": slug, "tex": tex, "models": models}
+    if slices_man:
+        manifest["slices"] = slices_man
+    if deps_man:
+        manifest["deps"] = deps_man
+    from .codec import lzma_chunk
+    payload = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    man_bytes = lzma_chunk(payload) if len(payload) > 256 else payload
+    man_rel = f"{BLOB_DIR}/{slug}_manifest{ext}"
+    man_file = root / man_rel
+    man_file.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(man_file, man_bytes)
     lua = runtime_path(root, slug)
     lua.parent.mkdir(parents=True, exist_ok=True)
-    lua.write_text(compose_runtime(manifest), encoding="utf-8", newline="\n")
-    summary["runtime"] = lua.stat().st_size
+    lua.write_text(compose_runtime(manifest_path=man_rel), encoding="utf-8", newline="\n")
+    summary["manifest"] = man_rel
+    summary["manifest_bytes"] = man_file.stat().st_size
+    summary["runtime"] = lua.stat().st_size + summary["manifest_bytes"]
     summary["models"] = len(models)
     return summary
 
@@ -401,6 +795,7 @@ def main(argv=None) -> int:
     s = convert(Path(args.addon), args.jobs, args.target, args.fill)
     if args.report:
         Path(args.report).write_text(json.dumps(s, indent=1), encoding="utf-8")
-    print(f"texture stream: {s['streamed']} textures {s['before']:,} -> blobs {s['blobs']:,} + placeholders "
-          f"{s['placeholders']:,} + runtime {s['runtime']:,} bytes; kept {s['kept']}", flush=True)
+    print(f"texture stream v3: {s['streamed']} textures {s['before']:,} -> blobs {s['blobs']:,} + placeholders "
+          f"{s['placeholders']:,} + runtime {s['runtime']:,} bytes (solid={s['solid_packs']} saved={s['solid_saved']:,}, "
+          f"delta={s['delta_count']} saved={s['delta_saved']:,}, dedup={s['dedup_saved']:,}); kept {s['kept']}", flush=True)
     return 0

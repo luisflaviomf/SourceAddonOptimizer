@@ -61,6 +61,8 @@ teste*.zip
 # Local scratch files
 /tmp_testfile*.txt
 /.worktrees/
+/_swarm_work/
+/native/*/build/
 
 # PyInstaller
 *.spec

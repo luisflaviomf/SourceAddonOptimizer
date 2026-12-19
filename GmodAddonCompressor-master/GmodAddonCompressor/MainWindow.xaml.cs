@@ -3356,6 +3356,8 @@ namespace GmodAddonCompressor
                 _context.CompressMagickUseAggressivePng = _settings.CompressMagickUseAggressivePng.Value;
             if (_settings.CompressPngLossless.HasValue)
                 _context.CompressPngLossless = _settings.CompressPngLossless.Value;
+            if (_settings.CompressPngQualityGuarded.HasValue)
+                _context.CompressPngQualityGuarded = _settings.CompressPngQualityGuarded.Value;
 
             if (_context.OptimizerPresetIndex == PresetCustomIndex)
             {
@@ -3445,7 +3447,8 @@ namespace GmodAddonCompressor
                 AudioOggQualityIndex = _context.OggQualityIndex,
                 CompressModeIndex = _context.CompressModeIndex,
                 CompressMagickUseAggressivePng = _context.CompressMagickUseAggressivePng,
-                CompressPngLossless = _context.CompressPngLossless
+                CompressPngLossless = _context.CompressPngLossless,
+                CompressPngQualityGuarded = _context.CompressPngQualityGuarded
             };
             SaveAddonMergeSettings(settings);
             settings.ExactEngineRoot = TextBox_ExactEngine.Text.Trim();
@@ -3957,9 +3960,13 @@ namespace GmodAddonCompressor
             AudioContext.WavCodec = _context.WavCodecIndex == 1
                 ? AudioContext.WavCodecKind.AdpcmMs
                 : AudioContext.WavCodecKind.Pcm16;
-            AudioContext.WavOptimization = _context.WavOptimizationIndex == 1
-                ? AudioContext.WavOptimizationKind.AdaptiveConservative
-                : AudioContext.WavOptimizationKind.Manual;
+            AudioContext.WavOptimization = _context.WavOptimizationIndex switch
+            {
+                1 => AudioContext.WavOptimizationKind.AdaptiveConservative,
+                2 => AudioContext.WavOptimizationKind.StreamUltraClean,
+                3 => AudioContext.WavOptimizationKind.StreamBalanced,
+                _ => AudioContext.WavOptimizationKind.Manual
+            };
 
             AudioContext.Mp3SampleRate = _context.WavRateList[Math.Clamp(_context.Mp3RateIndex, 0, _context.WavRateList.Length - 1)];
             AudioContext.Mp3BitrateKbps = _context.AudioBitrateList[Math.Clamp(_context.Mp3BitrateIndex, 0, _context.AudioBitrateList.Length - 1)];
@@ -4021,9 +4028,16 @@ namespace GmodAddonCompressor
             if (_context.CompressVTF) compressSystem.IncludeVTF();
             if (audioAvailable)
             {
-                if (_context.CompressWAV) compressSystem.IncludeWAV();
-                if (_context.CompressMP3) compressSystem.IncludeMP3();
-                if (_context.CompressOGG) compressSystem.IncludeOGG();
+                if (compressOptions.IsAudioStreamMode)
+                {
+                    compressSystem.IncludeAudioStream();
+                }
+                else
+                {
+                    if (_context.CompressWAV) compressSystem.IncludeWAV();
+                    if (_context.CompressMP3) compressSystem.IncludeMP3();
+                    if (_context.CompressOGG) compressSystem.IncludeOGG();
+                }
             }
             if (_context.CompressJPG) compressSystem.IncludeJPG();
             if (_context.CompressPNG) compressSystem.IncludePNG();
@@ -4137,6 +4151,8 @@ namespace GmodAddonCompressor
             bool isMagickPlusMode = _context.CompressModeIsMagickPlus;
             bool isScreenMode = _context.CompressModeIsScreen;
 
+            bool isAudioStreamMode = _context.CompressWAV && _context.WavOptimizationIsStream;
+
             return new CompressPipelineOptions
             {
                 Mode = isScreenMode
@@ -4152,7 +4168,10 @@ namespace GmodAddonCompressor
                 // advanced tabs: files the Tela engine does not handle (NOMIP, non-DXT) stay as they are
                 KeepScreenFallbacks = _wizardRunning,
                 // PNG: same pixels, smaller file (worker pnglossless) instead of the reduction of the method
-                LosslessPng = _context.CompressPngLossless
+                LosslessPng = _context.CompressPngLossless,
+                PngQualityGuarded = _context.CompressPngLossless && _context.CompressPngQualityGuarded,
+                AudioStreamProfile = isAudioStreamMode ? _context.AudioStreamProfileName : null,
+                AudioStreamReencodeOggMp3 = _wizardRunning || _context.CompressMP3 || _context.CompressOGG
             };
         }
 

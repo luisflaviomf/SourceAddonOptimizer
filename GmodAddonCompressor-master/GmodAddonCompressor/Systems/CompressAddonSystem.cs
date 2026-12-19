@@ -53,6 +53,7 @@ namespace GmodAddonCompressor.Systems
         private List<string> _validFileExtensions = new List<string>();
         private string _directoryPath;
         private Dictionary<string, ICompress> _compressServices = new Dictionary<string, ICompress>();
+        private AudioStreamEdit? _audioStreamService;
         private readonly ILogger _logger = LogSystem.CreateLogger<CompressAddonSystem>();
         private readonly Func<FileInfo, bool>? _fileFilter;
         private readonly CompressPipelineOptions _pipelineOptions;
@@ -72,25 +73,51 @@ namespace GmodAddonCompressor.Systems
             _compressServices.Add(extension, new LUAEdit());
         }
 
+        private AudioStreamEdit GetOrCreateAudioStreamService() =>
+            _audioStreamService ??= new AudioStreamEdit(
+                _directoryPath,
+                _pipelineOptions.AudioStreamProfile,
+                _pipelineOptions.AudioStreamReencodeOggMp3);
+
+        internal void IncludeAudioStream()
+        {
+            var streamService = GetOrCreateAudioStreamService();
+            AddValidFileExtensions(".wav");
+            _compressServices[".wav"] = streamService;
+            if (_pipelineOptions.AudioStreamReencodeOggMp3)
+            {
+                AddValidFileExtensions(".mp3");
+                _compressServices[".mp3"] = streamService;
+                AddValidFileExtensions(".ogg");
+                _compressServices[".ogg"] = streamService;
+            }
+        }
+
         internal void IncludeOGG()
         {
             string extension = ".ogg";
             AddValidFileExtensions(extension);
-            _compressServices.Add(extension, new OGGEdit());
+            _compressServices[extension] = _pipelineOptions.IsAudioStreamMode
+                ? GetOrCreateAudioStreamService()
+                : new OGGEdit();
         }
 
         internal void IncludeMP3()
         {
             string extension = ".mp3";
             AddValidFileExtensions(extension);
-            _compressServices.Add(extension, new MP3Edit());
+            _compressServices[extension] = _pipelineOptions.IsAudioStreamMode
+                ? GetOrCreateAudioStreamService()
+                : new MP3Edit();
         }
 
         internal void IncludeWAV()
         {
             string extension = ".wav";
             AddValidFileExtensions(extension);
-            _compressServices.Add(extension, new WAVEdit());
+            _compressServices[extension] = _pipelineOptions.IsAudioStreamMode
+                ? GetOrCreateAudioStreamService()
+                : new WAVEdit();
         }
 
         internal void IncludeVTF()
@@ -137,7 +164,7 @@ namespace GmodAddonCompressor.Systems
             string extension = ".png";
             AddValidFileExtensions(extension);
             if (_pipelineOptions.LosslessPng)
-                _compressServices.Add(extension, new LosslessPngEdit(_directoryPath));
+                _compressServices.Add(extension, new LosslessPngEdit(_directoryPath, _pipelineOptions.PngQualityGuarded));
             else if (_pipelineOptions.ShouldUseMagickForAggressivePng)
                 _compressServices.Add(extension, new MagickPngEdit());
             else

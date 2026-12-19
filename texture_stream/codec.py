@@ -562,8 +562,11 @@ def down2(p, w, h):
     return 0.5 * (p[:, 0::2] + p[:, 1::2]), max(1, w // 2), h
 
 
-def lua_vtf(data: bytes, preview=False) -> bytes:
-    """VTF bytes as decoder.lua builds them (up to float rounding)."""
+def lua_vtf(data: bytes, preview=False, base_planes=None) -> bytes:
+    """VTF bytes as decoder.lua builds them (dispatches automatically between GMOT v2 and GMOT v3)."""
+    if len(data) >= 5 and data[:5] == b"GMOT\x03":
+        from . import codec_v3
+        return codec_v3.lua_vtf_v3(data, preview=preview, base_planes=base_planes)
     planes, mode, header, out_fmt, mips, (w, h) = decode_planes(data, preview)
     n = len(planes)
     has_alpha = n == (2 if mode == 1 else 3) + 1

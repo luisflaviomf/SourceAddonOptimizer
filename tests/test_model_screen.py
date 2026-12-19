@@ -38,7 +38,20 @@ def test_douglas_peucker_keeps_only_corners_of_a_square_path():
 def test_profiles_are_ordered():
     b, s = S.PROFILES["balanced"], S.PROFILES["strong"]
     assert s.px > b.px and s.normal_deg > b.normal_deg and s.uv_texels > b.uv_texels
-    assert s.drop_tangents and not b.drop_tangents
+    # Dec-2026 Steam GMod datacache.dll rejects VVD files with tangentDataStart == 0 across ALL profiles.
+    for name, prof in S.PROFILES.items():
+        assert not prof.drop_tangents, name
+
+
+def test_rewrite_model_bytes_never_emits_zero_tangent_offset():
+    """Even when a legacy caller passes drop_tangents=True, rewrite_model_bytes keeps valid Vector4D tangents."""
+    from model_screen.binary import rewrite_model_bytes
+    probe_mdl = PROBE / "probe_v1.mdl"
+    _m, vvd_b, _x, st = rewrite_model_bytes(probe_mdl, {}, drop_tangents=True)
+    nverts = struct.unpack_from("<i", vvd_b, 16)[0]
+    vstart, tstart = struct.unpack_from("<ii", vvd_b, 56)
+    assert nverts > 0 and st["vertices_after"] == nverts
+    assert tstart == vstart + nverts * 48 and tstart + nverts * 16 == len(vvd_b)
 
 
 @pytest.mark.skipif(not SAMPLE.exists(), reason="LVS sample models not on this machine")
@@ -54,8 +67,10 @@ def test_real_model_is_simplified_and_still_loads(tmp_path, profile):
     shutil.copy2(mdl.with_suffix(".phy"), tmp_path / (mdl.stem + ".phy"))
     a, b = load_model(mdl), load_model(tmp_path / mdl.name)
     assert len(a.meshes) == len(b.meshes)
-    tstart = struct.unpack_from("<i", (tmp_path / (mdl.stem + ".vvd")).read_bytes(), 60)[0]
-    assert (tstart == 0) == S.PROFILES[profile].drop_tangents
+    vvd_b = (tmp_path / (mdl.stem + ".vvd")).read_bytes()
+    nverts = struct.unpack_from("<i", vvd_b, 16)[0]
+    vstart, tstart = struct.unpack_from("<ii", vvd_b, 56)
+    assert tstart == vstart + nverts * 48 and tstart + nverts * 16 == len(vvd_b)
 
 
 @pytest.mark.skipif(not SAMPLE.exists(), reason="LVS sample models not on this machine")

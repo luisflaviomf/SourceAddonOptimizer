@@ -29,11 +29,18 @@ namespace GmodAddonCompressor.Models
         // PNG: lossless recompression in the worker (pnglossless: same pixels, same image size) instead of
         // the reduction of the selected method. Always on in the Otimizar assistant.
         public bool LosslessPng { get; init; }
+        // Opt-in quality-guarded 256-colour palette (--quality-guarded) on top of pnglossless (strictly lossless by default).
+        public bool PngQualityGuarded { get; init; }
+        // Audio stream (worker audiostream: GMOA v2.1 + Hybrid Vorbis-in-WAV + NMR-gated OGG/MP3).
+        // Null/empty keeps the existing WAV/OGG/MP3 single-file / adaptive paths.
+        public string? AudioStreamProfile { get; init; }
+        public bool AudioStreamReencodeOggMp3 { get; init; } = true;
 
         public bool IsMagickMode => Mode == CompressPipelineMode.Magick;
         public bool IsMaximumMode => Mode == CompressPipelineMode.Maximum;
         public bool IsMagickPlusMode => Mode == CompressPipelineMode.MagickPlus;
         public bool IsScreenMode => Mode == CompressPipelineMode.Screen;
+        public bool IsAudioStreamMode => !string.IsNullOrWhiteSpace(AudioStreamProfile);
         public bool IsMagickFamilyMode => IsMagickMode || IsMagickPlusMode;
         public bool ShouldUseMagickForCommonVtf => IsMagickFamilyMode && UseMagickForCommonVtf;
         public bool ShouldUseMagickForAggressivePng => IsMagickFamilyMode && UseMagickForAggressivePng;
@@ -41,13 +48,20 @@ namespace GmodAddonCompressor.Models
 
         public string BuildRoutingSummary()
         {
-            const string losslessPng = "PNG: sem perda (mesmos pixels, mesmo tamanho de imagem).";
+            string losslessPng = PngQualityGuarded
+                ? "PNG: qualidade garantida (paleta 256 cores validada por PSNR/SSIM, com fallback sem perda)."
+                : "PNG: sem perda (mesmos pixels, mesmo tamanho de imagem).";
             string pngText = LosslessPng
                 ? losslessPng
                 : ShouldUseMagickForAggressivePng
                 ? "PNG: ImageMagick agressivo (q256), com o Clássico se falhar."
                 : "PNG: Clássico.";
-            string others = LosslessPng ? $"{losslessPng} Os outros tipos usam o Clássico." : "Os outros tipos usam o Clássico.";
+            string audioText = IsAudioStreamMode
+                ? $"Sons: stream ({AudioStreamProfile})."
+                : "Sons: Clássico.";
+            string others = LosslessPng
+                ? (IsAudioStreamMode ? $"{losslessPng} {audioText} Os outros tipos usam o Clássico." : $"{losslessPng} Os outros tipos usam o Clássico.")
+                : (IsAudioStreamMode ? $"{audioText} Os outros tipos usam o Clássico." : "Os outros tipos usam o Clássico.");
 
             if (IsScreenMode)
                 return $"VTF: motor Padrão (por visibilidade na tela), perfil {ScreenProfile}. VTF fora de DXT ou sem mipmaps usam o Clássico. {others}";
@@ -56,12 +70,14 @@ namespace GmodAddonCompressor.Models
                 return $"VTF: lote Maximum (VTF universal, perfil {MaximumVtfProfile}) com checagens de qualidade por nível. {others}";
 
             if (IsMagickPlusMode)
-                return $"VTF: Magick e depois conversão exata BC3→BC1 quando o alpha não é usado. {pngText} JPG, sons e Lua: Clássico.";
+                return $"VTF: Magick e depois conversão exata BC3→BC1 quando o alpha não é usado. {pngText} {audioText} JPG e Lua: Clássico.";
 
             if (!IsMagickMode)
-                return LosslessPng ? $"{losslessPng} Os outros tipos marcados usam o Clássico." : "Todos os tipos marcados usam o Clássico.";
+                return LosslessPng || IsAudioStreamMode
+                    ? $"{(LosslessPng ? losslessPng + " " : string.Empty)}{(IsAudioStreamMode ? audioText + " " : string.Empty)}Os outros tipos marcados usam o Clássico."
+                    : "Todos os tipos marcados usam o Clássico.";
 
-            return $"VTF: mesmo caminho do Clássico. {pngText} JPG, sons e Lua: Clássico.";
+            return $"VTF: mesmo caminho do Clássico. {pngText} {audioText} JPG e Lua: Clássico.";
         }
     }
 }

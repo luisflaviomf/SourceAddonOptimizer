@@ -292,13 +292,13 @@
                                             <TextBlock Text="Custo-benefício" FontSize="16" FontWeight="SemiBold" Margin="0,0,8,4" />
                                             <Border Style="{StaticResource M3Chip}" Margin="0,0,0,4"><TextBlock Text="Recomendado" FontSize="12" Foreground="{DynamicResource OnSecondaryContainer}" /></Border>
                                         </WrapPanel>
-                                        <TextBlock Text="Bem menor, com perda quase invisível. Levou o pacote LVS de 1375 para 68 MiB." Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                                        <TextBlock Text="Bem menor, mantendo alta fidelidade em modelos, texturas e sons em stream." Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </RadioButton>
                                 <RadioButton Style="{StaticResource ChoiceCard}" GroupName="WizardProfile" IsChecked="{Binding ProfileMax, Mode=TwoWay}" Margin="6,0,0,8">
                                     <StackPanel>
                                         <TextBlock Text="Máximo" FontSize="16" FontWeight="SemiBold" />
-                                        <TextBlock Text="O menor possível: texturas em stream a 31 dB, perde um pouco de granulado de perto." Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                        <TextBlock Text="O menor possível: modelos, texturas e sons em stream compacto." Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,4,0,0" />
                                     </StackPanel>
                                 </RadioButton>
                             </UniformGrid>
@@ -355,6 +355,10 @@
                                         <WrapPanel>
                                         <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomSounds" Content="Não mexer"
                                                      IsChecked="{Binding CustomSounds, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=none, Mode=TwoWay}" />
+                                        <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomSounds" Content="Stream"
+                                                     IsChecked="{Binding CustomSounds, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=stream, Mode=TwoWay}" />
+                                        <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomSounds" Content="Stream compacto"
+                                                     IsChecked="{Binding CustomSounds, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=stream_compact, Mode=TwoWay}" />
                                         <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomSounds" Content="Adaptativo"
                                                      IsChecked="{Binding CustomSounds, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=adaptive, Mode=TwoWay}" />
                                         <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomSounds" Content="Manual"
@@ -376,12 +380,16 @@
                                             </StackPanel>
                                         </UniformGrid>
 
-                                        <CheckBox IsChecked="{Binding CustomPng, Mode=TwoWay}" Margin="0,16,0,0">
-                                            <StackPanel>
-                                                <TextBlock Text="Recomprimir PNG sem perda" />
-                                                <TextBlock Text="Ícones e imagens de interface ficam menores com os mesmos pixels." FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-                                            </StackPanel>
-                                        </CheckBox>
+                                        <TextBlock Text="Imagens PNG" FontSize="14" FontWeight="SemiBold" Margin="0,16,0,10" />
+                                        <WrapPanel>
+                                        <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomPngMode" Content="Não mexer"
+                                                     IsChecked="{Binding CustomPngMode, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=none, Mode=TwoWay}" />
+                                        <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomPngMode" Content="Sem perda"
+                                                     IsChecked="{Binding CustomPngMode, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=lossless, Mode=TwoWay}" />
+                                        <RadioButton Style="{StaticResource ChoiceChip}" GroupName="CustomPngMode" Content="Qualidade garantida"
+                                                     IsChecked="{Binding CustomPngMode, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=guarded, Mode=TwoWay}" />
+                                        </WrapPanel>
+                                        <TextBlock Text="{Binding CustomPngHint}" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,6" />
                                         <CheckBox IsChecked="{Binding CustomLua, Mode=TwoWay}" Margin="0,10,0,6">
                                             <StackPanel>
                                                 <TextBlock Text="Minificar scripts Lua" />
@@ -1285,11 +1293,18 @@
                         <!-- Redução de imagens (PNG, JPG e modos antigos) -->
                         <Expander Style="{StaticResource M3Expander}" Header="Imagens PNG e JPG">
                             <StackPanel>
-                                <CheckBox Margin="0,0,0,14" IsChecked="{Binding CompressPngLossless}" IsEnabled="{Binding CompressPNG}">
+                                <CheckBox Margin="0,0,0,10" IsChecked="{Binding CompressPngLossless}" IsEnabled="{Binding CompressPNG}">
                                     <StackPanel>
                                         <TextBlock Text="PNG sem perda" />
                                         <TextBlock Style="{StaticResource FieldHint}" Margin="0,2,0,0"
                                                    Text="Recomprime os PNG com os mesmos pixels e o mesmo tamanho de imagem. Com isto marcado, o fator abaixo vale só para JPG." />
+                                    </StackPanel>
+                                </CheckBox>
+                                <CheckBox Margin="24,0,0,14" IsChecked="{Binding CompressPngQualityGuarded}" IsEnabled="{Binding CompressPngQualityGuardedEnabled}">
+                                    <StackPanel>
+                                        <TextBlock Text="Qualidade garantida (paleta 256 cores)" />
+                                        <TextBlock Style="{StaticResource FieldHint}" Margin="0,2,0,0"
+                                                   Text="Reduz ainda mais PNGs elegíveis com validação PSNR/SSIM, mantendo fallback sem perda." />
                                     </StackPanel>
                                 </CheckBox>
                                 <TextBlock Style="{StaticResource FieldHint}" Margin="2,0,0,12"
@@ -1353,9 +1368,14 @@
                                                      IsChecked="{Binding WavOptimizationIndex, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=0, Mode=TwoWay}" />
                                         <RadioButton Style="{StaticResource ChoiceChip}" GroupName="WavProfile" Content="Adaptativo conservador"
                                                      IsChecked="{Binding WavOptimizationIndex, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=1, Mode=TwoWay}" />
+                                        <RadioButton Style="{StaticResource ChoiceChip}" GroupName="WavProfile" Content="Stream"
+                                                     IsChecked="{Binding WavOptimizationIndex, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=2, Mode=TwoWay}" />
+                                        <RadioButton Style="{StaticResource ChoiceChip}" GroupName="WavProfile" Content="Stream compacto"
+                                                     IsChecked="{Binding WavOptimizationIndex, Converter={StaticResource ValueEqualsConverter}, ConverterParameter=3, Mode=TwoWay}" />
                                     </WrapPanel>
                                     <TextBlock Style="{StaticResource FieldHint}" Margin="2,0,0,10"
-                                               Text="Manual usa exatamente os valores abaixo. Adaptativo usa esses valores como referência e só troca um som quando ele fica menor sem piorar." />
+                                               Text="{Binding WavOptimizationHint}" />
+                                    <StackPanel Visibility="{Binding WavManualSettingsVisibility}">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition />
@@ -1381,6 +1401,7 @@
                                     <CheckBox Margin="0,12,0,0" IsChecked="{Binding AudioLoopSafe}">
                                         <TextBlock Text="Proteger loops (mantém os pontos de repetição)" TextWrapping="Wrap" />
                                     </CheckBox>
+                                    </StackPanel>
                                 </StackPanel>
 
                                 <StackPanel Margin="0,18,0,0" Visibility="{Binding CompressMp3ProfileVisibility}">

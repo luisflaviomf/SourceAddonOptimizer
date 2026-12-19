@@ -39,7 +39,8 @@ namespace GmodAddonCompressor.Systems.Optimizer
         int WavCodecIndex,
         string SoundsLine,
         bool Lua = false,
-        bool Png = false);
+        bool Png = false,
+        bool PngQualityGuarded = false);
 
     /// <summary>One option of the Personalizado chips.</summary>
     internal sealed record WizardChoice(string Key, int Index, string Label, string Description);
@@ -55,10 +56,14 @@ namespace GmodAddonCompressor.Systems.Optimizer
         internal const string None = "none";
 
         /// <summary>
-        /// Every preset recompresses the PNG files without changing a pixel (worker pnglossless); shown at
-        /// the end of the textures line.
+        /// Suffix shown at the end of the textures line for strictly lossless PNG recompression (worker pnglossless).
         /// </summary>
         internal const string PngSuffix = " · PNG sem perda";
+
+        /// <summary>
+        /// Suffix shown at the end of the textures line for quality-guarded PNG recompression (worker pnglossless --quality-guarded).
+        /// </summary>
+        internal const string PngGuardedSuffix = " · PNG qualidade garantida";
 
         // Models "Tela" profile indices (MainWindowContext._modelsScreenProfileList)
         internal static readonly WizardChoice[] ModelChoices =
@@ -86,8 +91,17 @@ namespace GmodAddonCompressor.Systems.Optimizer
         internal static readonly WizardChoice[] SoundChoices =
         {
             new(None, -1, "Não mexer", "Os sons ficam como estão."),
-            new("adaptive", 1, "Adaptativo", "Escolhe por som o menor formato sem piorar. Loops preservados."),
-            new("manual", 0, "Manual", "Você escolhe taxa, canais e formato. Loops preservados.")
+            new("stream", 2, "Stream", "Ultra-Clean: loops e estéreo decodificados no jogo, mono curto em Vorbis nativo e OGG/MP3 validados por qualidade."),
+            new("stream_compact", 3, "Stream compacto", "Balanced: mesma arquitetura de stream com compressão perceptual mais forte e loops preservados."),
+            new("adaptive", 1, "Adaptativo", "Escolhe por som o menor formato WAV sem piorar. Loops preservados."),
+            new("manual", 0, "Manual", "Você escolhe taxa, canais e formato WAV. Loops preservados.")
+        };
+
+        internal static readonly WizardChoice[] PngChoices =
+        {
+            new(None, -1, "Não mexer", "Os arquivos PNG ficam como estão."),
+            new("lossless", 0, "Sem perda", "Ícones e imagens de interface ficam menores com exatamente os mesmos pixels."),
+            new("guarded", 1, "Qualidade garantida", "Paleta 256 cores validada por PSNR/SSIM, mantendo fallback sem perda quando necessário.")
         };
 
         internal static readonly string[] WavRates = { "44100 Hz", "22050 Hz", "11025 Hz" };
@@ -104,29 +118,27 @@ namespace GmodAddonCompressor.Systems.Optimizer
                 true, 4, "Geometria intacta, só empacotamento exato",
                 true, 3, "Sem reduzir, só conversão exata BC3→BC1" + PngSuffix,
                 IncludeWav: false, WavOptimizationIndex: 0, WavRateIndex: 0, WavChannelsIndex: 0, WavCodecIndex: 0,
-                "Não mexe nos sons", Png: true),
-            // Smallest size. Textures: the texture stream at 31 dB ("Stream máximo"). Sounds exactly as in
-            // Custo-benefício (adaptive conservative, same reference): Luis (2026-11-08) wants that one for every
-            // profile, not forced ADPCM.
+                "Não mexe nos sons", Png: true, PngQualityGuarded: false),
+            // Smallest size: GMOS v9 models stream + GMOT v3 Compact textures stream (stream_max) +
+            // quality-guarded PNG + GMOA v2.1 Stream Compacto (balanced).
             WizardProfile.Max => new WizardSettings(
                 true, 3, "Stream: modelos grandes desenhados por Lua no jogo",
-                true, 5, "Stream máximo: texturas decodificadas no jogo, 31 dB" + PngSuffix,
-                IncludeWav: true, WavOptimizationIndex: 1, WavRateIndex: 1, WavChannelsIndex: 1, WavCodecIndex: 0,
-                "Adaptativo conservador", Png: true),
-            // Models stream + the texture stream at 34 dB (Luis, 2026-11-09: the stream becomes the main method;
-            // test bench textures 839 -> 97 MiB). The adaptive WAV profile compares against the manual reference:
-            // 22050 Hz mono PCM16 as in his runs (sounds 28.3 -> 9.5 MB); a 44100 Hz stereo reference makes the
-            // fallback files bigger than the originals.
+                true, 5, "Stream máximo: texturas compactas decodificadas no jogo" + PngGuardedSuffix,
+                IncludeWav: true, WavOptimizationIndex: 3, WavRateIndex: 1, WavChannelsIndex: 1, WavCodecIndex: 0,
+                "Stream compacto (Balanced)", Png: true, PngQualityGuarded: true),
+            // Default Custo-benefício: GMOS v9 models stream + GMOT v3 HQ textures stream (stream) +
+            // quality-guarded PNG + GMOA v2.1 Stream Ultra-Clean (ultra_clean).
             _ => new WizardSettings(
                 true, 3, "Stream: modelos grandes desenhados por Lua no jogo",
-                true, 4, "Stream: texturas decodificadas no jogo" + PngSuffix,
-                IncludeWav: true, WavOptimizationIndex: 1, WavRateIndex: 1, WavChannelsIndex: 1, WavCodecIndex: 0,
-                "Adaptativo conservador", Png: true)
+                true, 4, "Stream: texturas decodificadas no jogo" + PngGuardedSuffix,
+                IncludeWav: true, WavOptimizationIndex: 2, WavRateIndex: 1, WavChannelsIndex: 1, WavCodecIndex: 0,
+                "Stream (Ultra-Clean)", Png: true, PngQualityGuarded: true)
         };
 
         /// <summary>Settings of the Personalizado profile from the chips the user picked.</summary>
         internal static WizardSettings ForCustom(string models, string textures, string sounds,
-            int wavRateIndex, int wavChannelsIndex, int wavCodecIndex, bool lua, bool png = true)
+            int wavRateIndex, int wavChannelsIndex, int wavCodecIndex, bool lua, bool png = true,
+            bool pngQualityGuarded = false)
         {
             var m = Find(ModelChoices, models);
             var t = Find(TextureChoices, textures);
@@ -137,26 +149,37 @@ namespace GmodAddonCompressor.Systems.Optimizer
             string soundsLine = s.Key switch
             {
                 None => "Não mexe nos sons",
+                "stream" => "Stream (Ultra-Clean)",
+                "stream_compact" => "Stream compacto (Balanced)",
                 "adaptive" => "Adaptativo conservador",
                 _ => $"Manual · {WavRates[rate]} · {WavChannels[channels]} · {WavCodecs[codec]}"
             };
             if (lua)
                 soundsLine += " · Lua minificado";
+            bool guarded = png && pngQualityGuarded;
+            string pngSuffix = !png ? string.Empty : guarded ? PngGuardedSuffix : PngSuffix;
             string modelsLine = m.Key == None ? "Não mexe nos modelos" : m.Label;
-            string texturesLine = (t.Key == None ? "Não mexe nas texturas" : t.Label) + (png ? PngSuffix : string.Empty);
-            // adaptive uses the same reference as Custo-benefício (22050 Hz mono PCM16)
+            string texturesLine = (t.Key == None ? "Não mexe nas texturas" : t.Label) + pngSuffix;
             bool adaptive = s.Key == "adaptive";
+            int wavOptIndex = s.Key switch
+            {
+                "stream" => 2,
+                "stream_compact" => 3,
+                "adaptive" => 1,
+                _ => 0
+            };
             return new WizardSettings(
                 m.Key != None, Math.Max(0, m.Index), modelsLine,
                 t.Key != None, Math.Max(0, t.Index), texturesLine,
                 IncludeWav: s.Key != None,
-                WavOptimizationIndex: adaptive ? 1 : 0,
+                WavOptimizationIndex: wavOptIndex,
                 WavRateIndex: adaptive ? 1 : rate,
                 WavChannelsIndex: adaptive ? 1 : channels,
                 WavCodecIndex: adaptive ? 0 : codec,
                 soundsLine,
                 lua,
-                png);
+                png,
+                guarded);
         }
 
         internal static string Title(WizardProfile profile) => profile switch

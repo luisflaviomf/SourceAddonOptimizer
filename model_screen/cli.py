@@ -62,12 +62,35 @@ def _resolver(addon_root: str, siblings: bool = False):
     return res
 
 
+def _prescan_stream(args):
+    """Pre-scan one stream candidate: flatten LODs, check eligibility, extract component hashes."""
+    mdl_path, addon_root, out_root_str, ext = args
+    mdl = Path(mdl_path)
+    out_root = Path(out_root_str)
+    rel = mdl.relative_to(out_root).as_posix()
+    rel_l = rel.lower()
+    try:
+        from .binary import flatten_lods
+        import model_stream
+        from model_stream import encoder
+        flatten_lods(mdl)
+        ok, _why = encoder.eligible(mdl)
+        if not ok:
+            return rel_l, None
+        resolver = _resolver(addon_root, siblings=True)
+        comps = encoder.extract_components(mdl, resolver)
+        return rel_l, (model_stream.stream_name(rel, ext), comps)
+    except Exception:
+        return rel_l, None
+
+
 def _process_one(args):
     mdl_path, addon_root, profile_name = args[:3]
     mode = args[3] if len(args) > 3 else None          # "stream" for models the stream profile streams
     out_root = Path(args[4]) if len(args) > 4 else None
     fp_kind = args[5] if len(args) > 5 else None       # first-person model (texlab.firstperson)
     kept = args[6] if len(args) > 6 else None          # material made at run time (runtime_materials)
+    pool_plan = args[7] if len(args) > 7 else None     # owner-inline GMOS v9 cross/intra-model pool plan
     from texlab.source_model import load_model
     from .binary import rewrite_model_bytes
     from .simplify import PROFILES, first_person, simplify_model
@@ -103,7 +126,8 @@ def _process_one(args):
             ext = stream_extension(str(addon_root), model_stream.STREAM_DIR)[0]
             name = model_stream.stream_name(rel, ext)
             try:
-                mdl_b, vvd_b, vtx_b, sbytes = model_stream.stream_model(mdl, rel, out_root, resolver, ext=ext)
+                mdl_b, vvd_b, vtx_b, sbytes = model_stream.stream_model(
+                    mdl, rel, out_root, resolver, ext=ext, pool_plan=pool_plan)
                 st = {"vertices_before": _vvd_count(mdl), "vertices_after": _vvd_count_bytes(vvd_b)}
                 streamed = {"stream": name, "stream_bytes": sbytes}
             except Exception as why:       # not streamable (weighted skinning...): Forte + espelho
@@ -243,7 +267,7 @@ def main(argv: list[str]) -> int:
     from .simplify import PROFILES
     ap.add_argument("--profile", choices=tuple(PROFILES), default="balanced")
     ap.add_argument("--jobs", type=int, default=0, help="worker processes (0 = automatic)")
-    ap.add_argument("--stream-min-kb", type=int, default=20, help="stream profile: smallest model streamed")
+    ap.add_argument("--stream-min-kb", type=int, default=4, help="stream profile: smallest model streamed")
     ap.add_argument("--in-place", action="store_true", help="process the given folder itself (no copy)")
     ap.add_argument("--overwrite", action="store_true", help="replace an existing output folder")
     args = ap.parse_args(argv)
@@ -306,6 +330,8 @@ def main(argv: list[str]) -> int:
     if _P[args.profile].engine == "stream":
         import model_stream
         for i, m in enumerate(models):
+            if kept[i]:
+                continue
             size = sum(_size(m, e) for e in (".mdl", ".vvd", ".dx90.vtx"))
             rel = m.relative_to(out).as_posix()
             if model_stream.wants_stream(rel, size, args.stream_min_kb * 1024):
@@ -315,9 +341,26 @@ def main(argv: list[str]) -> int:
         if copy_only:
             rows = _kept_rows(models, out)
         else:
-            futures = {ex.submit(_process_one, (str(models[i]), str(src), args.profile, modes[i], str(out),
-                                                fp_kinds[i], kept[i])): i
-                       for i in order}
+            pool_plans: dict = {}
+            stream_indices = [i for i in order if modes[i] == "stream"]
+            if len(stream_indices) >= 2:
+                import model_stream
+                from texlab.packing import stream_extension
+                s_ext = stream_extension(str(src), model_stream.STREAM_DIR)[0]
+                pre_futs = [ex.submit(_prescan_stream, (str(models[i]), str(src), str(out), s_ext))
+                            for i in stream_indices]
+                comp_map = {}
+                for fut in pre_futs:
+                    rel_l, info = fut.result()
+                    if info is not None:
+                        comp_map[rel_l] = info
+                if len(comp_map) >= 2:
+                    from model_stream import encoder as _ms_enc
+                    pool_plans = _ms_enc.build_pool_plans(comp_map)
+            futures = {ex.submit(_process_one, (
+                str(models[i]), str(src), args.profile, modes[i], str(out),
+                fp_kinds[i], kept[i], pool_plans.get(models[i].relative_to(out).as_posix().lower()))): i
+                for i in order}
             for fut in as_completed(futures):
                 res = fut.result()
                 by_index[futures[fut]] = res
@@ -328,6 +371,29 @@ def main(argv: list[str]) -> int:
                     print(f"[WARN] kept original: {rel}: {res['error']}", flush=True)
                 print(DONE.format(i=done, n=n, path=rel), flush=True)
             rows = [by_index[i] for i in range(n)]
+            # Safety guard: if any owner model failed, re-encode consumers that referenced it without ext refs
+            if pool_plans:
+                failed_streams = set()
+                for i, r in enumerate(rows):
+                    if modes[i] == "stream" and not (r.get("ok") and r.get("stream")):
+                        rel_l = models[i].relative_to(out).as_posix().lower()
+                        import model_stream
+                        from texlab.packing import stream_extension
+                        s_ext = stream_extension(str(src), model_stream.STREAM_DIR)[0]
+                        failed_streams.add(model_stream.stream_name(rel_l, s_ext))
+                if failed_streams:
+                    for i, m in enumerate(models):
+                        rel_l = m.relative_to(out).as_posix().lower()
+                        plan = pool_plans.get(rel_l)
+                        if plan and any(sp in failed_streams for sp, _ in plan.get("ext_cross", {}).values()):
+                            # Re-copy original from src before re-encoding standalone
+                            rel_p = m.relative_to(out)
+                            stem_src = Path(str((src / rel_p).with_suffix("")))
+                            stem_out = Path(str(m.with_suffix("")))
+                            for e_c in (".mdl", ".vvd", ".dx90.vtx"):
+                                shutil.copyfile(str(stem_src) + e_c, str(stem_out) + e_c)
+                            rows[i] = _process_one((str(m), str(src), args.profile, modes[i], str(out),
+                                                    fp_kinds[i], kept[i], None))
         manifest = {Path(r["model"]).relative_to(out).as_posix().lower(): r["stream"]
                     for r in rows if r.get("ok") and r.get("stream")}
         if manifest:

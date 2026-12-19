@@ -15,10 +15,13 @@ import numpy as np
 from .bcnp import bc3_to_bc1, decode_bc
 
 FMT_NAMES = {0: "RGBA8888", 1: "ABGR8888", 2: "RGB888", 3: "BGR888", 4: "RGB565", 5: "I8", 6: "IA88",
-             8: "A8", 12: "BGRA8888", 13: "DXT1", 14: "DXT3", 15: "DXT5", 16: "BGRX8888",
-             20: "DXT1_ONEBITALPHA", 24: "RGBA16161616F", 25: "RGBA16161616"}
+             7: "P8", 8: "A8", 9: "RGB888_BLUESCREEN", 10: "BGR888_BLUESCREEN", 11: "ARGB8888",
+             12: "BGRA8888", 13: "DXT1", 14: "DXT3", 15: "DXT5", 16: "BGRX8888", 17: "BGR565",
+             18: "BGRX5551", 19: "BGRA4444", 20: "DXT1_ONEBITALPHA", 21: "BGRA5551", 22: "UV88",
+             23: "UVWQ8888", 24: "RGBA16161616F", 25: "RGBA16161616", 26: "UVLX8888"}
 BLOCK_BYTES = {13: 8, 20: 8, 14: 16, 15: 16}
-PIXEL_BYTES = {0: 4, 1: 4, 2: 3, 3: 3, 4: 2, 5: 1, 6: 2, 8: 1, 12: 4, 16: 4, 24: 8, 25: 8}
+PIXEL_BYTES = {0: 4, 1: 4, 2: 3, 3: 3, 4: 2, 5: 1, 6: 2, 7: 1, 8: 1, 9: 3, 10: 3, 11: 4,
+               12: 4, 16: 4, 17: 2, 18: 2, 19: 2, 21: 2, 22: 2, 23: 4, 24: 8, 25: 8, 26: 4}
 HIGHRES_TAG = b"\x30\x00\x00"
 LOWRES_TAG = b"\x01\x00\x00"
 NO_DATA_FLAG = 0x02

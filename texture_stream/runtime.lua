@@ -42,6 +42,9 @@ local prefetch_mb = CreateClientConVar("gmot_prefetch_mb", "256", true, false,
 local cache_mb = CreateClientConVar("gmot_cache_mb", "512", true, false,
     "Texture stream: MB of decoded textures kept in data/gmot for the next sessions (0: decode again every session)",
     0, 16384)
+local vram_mb = CreateClientConVar("gmot_vram_mb", "256", true, false,
+    "Texture stream: soft GPU VRAM budget in MB for full-res (>=1024px) streamed textures (0: disabled)",
+    0, 16384)
 
 local lower, gsub, SysTime = string.lower, string.gsub, SysTime
 -- a material or texture name as the game's file system reads it: either slash, repeated slashes as one, any
@@ -77,9 +80,13 @@ local function breathe()
     if in_worker and SysTime() > deadline then coroutine.yield() end
 end
 local stats = GMOT.Stats or {}
-for k, v in pairs({ decoded = 0, reused = 0, mounts = 0, decode_s = 0, worst = 0, failed = 0, preempted = 0 }) do
+for k, v in pairs({ decoded = 0, reused = 0, mounts = 0, decode_s = 0, worst = 0, failed = 0, preempted = 0,
+                    prewarmed = 0, demoted = 0, repromoted = 0 }) do
     stats[k] = stats[k] or v
 end
+local VRAM = { bytes = 0, demoted_n = 0, next_sweep = 0, idle_s = 15, scan_now = 0, sweeps = 0,
+               norm_m = {}, norm_mat = {}, model_t = {}, mat_t = {}, pending_ents = {} }
+GMOT.VRAM = VRAM
 stats.ops = stats.ops or {}
 stats.worst_what = stats.worst_what or ""
 GMOT.Stats = stats
@@ -117,13 +124,21 @@ local function fname(e, drop)
     return e.name .. "_h"
 end
 
-local function push(list, e, front)
-    if front then table.insert(list, 1, e) else list[#list + 1] = e end
+local function push(list, e, front, held)
+    if held then
+        table.insert(list, 1, e)
+    elseif front then
+        local idx = 1
+        while list[idx] and list[idx].held do idx = idx + 1 end
+        table.insert(list, idx, e)
+    else
+        list[#list + 1] = e
+    end
 end
 -- full: the full resolution is needed (else the preview is enough: what the GPU samples of a big texture on
 -- something small on screen); lo: only named by Lua, not seen drawn; held: what the player holds (first in
--- line). Asking again upgrades.
-local function want(e, full, lo, held)
+-- line); front: jump ahead of queued non-held work (e.g. newly spawned entities via OnEntityCreated).
+local function want(e, full, lo, held, front)
     local st = e.state
     if st == 3 or st == -1 then return end
     local big = e.side > PREVIEW
@@ -138,7 +153,10 @@ local function want(e, full, lo, held)
         if d then
             e.cached, e.got = d, d
             if d == 0 then e.want_full = true end
-            stats.reused = stats.reused + 1
+            if not e.reused_counted then
+                e.reused_counted = true
+                stats.reused = stats.reused + 1
+            end
             if lo then applies_bg[#applies_bg + 1] = e end
         end
     end
@@ -151,26 +169,44 @@ local function want(e, full, lo, held)
     end
     if not e.in_hi then
         e.in_hi = true
-        if e.cached then push(applies, e, held) end
+        if e.cached then push(applies, e, front, held) end
     end
     if held and not e.held then
         e.held = true
         -- already waiting further back in line: move up
         for _, list in ipairs({ applies, previews, queue }) do
-            for k = #list, 1, -1 do if list[k] == e then table.remove(list, k) push(list, e, true) end end
+            for k = #list, 1, -1 do if list[k] == e then table.remove(list, k) push(list, e, true, true) end end
+        end
+    elseif front and not e.held and e.state == 1 then
+        for _, list in ipairs({ applies, previews, queue }) do
+            for k = #list, 1, -1 do if list[k] == e then table.remove(list, k) push(list, e, true, false) end end
         end
     end
     if big and not e.in_prev and not e.got and (e.state or 0) < 2 then
         e.in_prev = true
-        push(previews, e, held)
+        push(previews, e, front, held)
     end
     if (full or not big) and not e.want_full then
         e.want_full = true
-        push(queue, e, held)
+        if e.demoted then
+            e.demoted = nil
+            VRAM.demoted_n = math.max(0, VRAM.demoted_n - 1)
+            stats.repromoted = stats.repromoted + 1
+            e.last_full = VRAM.scan_now > 0 and VRAM.scan_now or SysTime()
+        end
+        if has(e.name) then
+            -- full VTF is already mounted (e.g. VRAM re-promotion or warm cache): instant swap, 0 decodes
+            e.cached = 0
+            push(applies, e, front or true, held)
+        else
+            push(queue, e, front, held)
+        end
     end
 end
 
-local function want_list(l, full, lo, held) for k = 1, #l do want(l[k], full, lo, held) end end
+local function want_list(l, full, lo, held, front)
+    for k = 1, #l do want(l[k], full, lo, held, front) end
+end
 
 local function texture_is(m, param, e)
     local t = m:GetTexture(param)
@@ -187,21 +223,28 @@ end
 
 local LOOKED, look = {}, {}     -- materials seen on screen: asked for what they hold (look_inside), and the line
 -- SEEN_*: 1 = named by Lua, 2 = on screen (preview), 3 = on screen at full resolution
-local function want_material(name, full, lo)
+local function want_material(name, full, lo, front)
     if type(name) ~= "string" or name == "" then return end
     local lvl = lo and 1 or (full == false and 2 or 3)
+    local k = VRAM.norm_mat[name]
+    if not k then k = norm(name); VRAM.norm_mat[name] = k end
+    local l, e = BYMAT[k], BYREF[k]
+    if lvl >= 3 and (l or e) then
+        VRAM.mat_t[k] = VRAM.scan_now
+        if VRAM.demoted_n > 0 then
+            if l then for i = 1, #l do if l[i].demoted then want(l[i], true, nil, false, true) end end end
+            if e and e.demoted then want(e, true, nil, false, true) end
+        end
+    end
     if (SEEN_MAT[name] or 0) >= lvl then return end
     SEEN_MAT[name] = lvl
-    local k = norm(name)
-    local l = BYMAT[k]
-    if l then want_list(l, lvl == 3, lo) end
-    local e = BYREF[k]
+    if l then want_list(l, lvl == 3, lo, false, front) end
     if e then
         if not e.self_mat then
             e.self_mat = true       -- a material named like the texture (no VMT: the engine makes one)
             if e.lvl then point_self(e, fname(e, e.lvl)) end   -- decoded before anything named it this way
         end
-        want(e, lvl == 3, lo)
+        want(e, lvl == 3, lo, false, front)
     end
     if lvl >= 2 and not LOOKED[k] then
         LOOKED[k] = true
@@ -252,30 +295,52 @@ local function look_some(n)
 end
 
 -- model: path as the game gives it; ent: an entity using it (for models no manifest names, its materials);
--- full: false when the entity is small on screen
-local function want_model(model, ent, full, held)
+-- full: false when the entity is small on screen; held: local player's weapon/hands; front: immediate pre-warm
+local function want_model(model, ent, full, held, front)
     if type(model) ~= "string" or model == "" then return end
     local lvl = held and 4 or (full == false and 2 or 3)
+    local nm = VRAM.norm_m[model]
+    if not nm then nm = norm_model(model); VRAM.norm_m[model] = nm end
+    local l = BYMODEL[nm]
+    if lvl >= 3 then
+        if l then
+            VRAM.model_t[nm] = VRAM.scan_now
+            if VRAM.demoted_n > 0 then
+                for k = 1, #l do if l[k].demoted then want(l[k], true, nil, held, true) end end
+            end
+        elseif VRAM.demoted_n > 0 and ent and ent.GetMaterials then
+            for _, m in ipairs(ent:GetMaterials() or {}) do want_material(m, true) end
+        end
+    end
     local known = (SEEN_MODEL[model] or 0) >= lvl
     if known and (not ent or (SEEN_ENT[model] or 0) >= lvl) then return end
     if not known then
         SEEN_MODEL[model] = lvl
         if string.find(model, "%.vmt$") or string.find(model, "%.spr$") then  -- env_sprite & co: a material
             SEEN_ENT[model] = lvl
-            want_material(model, lvl >= 3)
+            want_material(model, lvl >= 3, nil, front)
             return
         end
-        local l = BYMODEL[norm_model(model)]
-        if l then want_list(l, lvl >= 3, nil, held) end
+        if l then want_list(l, lvl >= 3, nil, held, front) end
     end
     -- the materials the entity really has: the manifests only know the models that were next to the addon
     -- when it was optimized (a model of another addon can use these textures)
     if ent and (SEEN_ENT[model] or 0) < lvl then
         SEEN_ENT[model] = lvl
         if ent.GetMaterials then
-            for _, m in ipairs(ent:GetMaterials() or {}) do want_material(m, lvl >= 3) end
+            for _, m in ipairs(ent:GetMaterials() or {}) do want_material(m, lvl >= 3, nil, front) end
         end
     end
+end
+
+local function vtf_bytes_for(e, drop)
+    if not drop then return 0 end
+    if drop == 0 and e.full_bytes then return e.full_bytes end
+    if drop == e.P and e.prev_bytes then return e.prev_bytes end
+    if drop == 1 and e.half_bytes then return e.half_bytes end
+    if e.full_bytes then return math.floor(e.full_bytes / (4 ^ drop)) end
+    local s = math.max(1, math.floor((e.side or 0) / (2 ^ drop)))
+    return math.floor(s * s * 4 / 3)
 end
 
 -- a 2048 texture spread over a model narrower than ~256 px on screen is only sampled at its 512 level or lower
@@ -290,9 +355,14 @@ end
 -- points everything that shows the texture at its decoded VTF of this size. Each Material/SetTexture call
 -- can load a file (tens of ms the first time, and it cannot be split): the worker pauses between them when
 -- the frame's share is used. bg: nothing on screen waits for it; these calls then take ~10% of the time.
-local function apply(e, drop, bg)
-    if drop >= (e.lvl or 99) then return end   -- already showing this size or a finer one
-    step("apply " .. e.ref)
+-- demote: true when VRAM manager gracefully steps a long-unseen >=1024px texture back to its 512px preview.
+local function apply(e, drop, bg, demote)
+    if demote then
+        if not e.lvl or drop <= e.lvl then return end
+    elseif drop >= (e.lvl or 99) then
+        return   -- already showing this size or a finer one
+    end
+    step((demote and "demote " or "apply ") .. e.ref)
     local name = fname(e, drop)
     local refs = e.refs
     local cost = 0
@@ -324,11 +394,35 @@ local function apply(e, drop, bg)
         end
     end
     cost = cost + (SysTime() - t1)
+    local old_b = e.vram_b or 0
+    local new_b = vtf_bytes_for(e, drop)
+    e.vram_b = new_b
+    VRAM.bytes = math.max(0, VRAM.bytes + new_b - old_b)
     e.lvl = drop
-    if e.cached and e.cached >= drop then e.cached = nil end
-    e.state = drop == 0 and 3 or 2
-    local dt = SysTime() - (e.t0 or SysTime())
-    if drop == 0 then e.ready = dt elseif drop == e.P then e.pready = dt else e.hready = dt end
+    if demote then
+        e.cached = nil
+        e.state = 2
+        e.want_full = false
+        e.half = false
+        if not e.demoted then
+            e.demoted = true
+            VRAM.demoted_n = VRAM.demoted_n + 1
+        end
+        stats.demoted = stats.demoted + 1
+    else
+        if e.cached and e.cached >= drop then e.cached = nil end
+        e.state = drop == 0 and 3 or 2
+        if e.demoted and drop < e.P then
+            e.demoted = nil
+            VRAM.demoted_n = math.max(0, VRAM.demoted_n - 1)
+        end
+        if drop < e.P then
+            e.last_full = VRAM.scan_now > 0 and VRAM.scan_now or SysTime()
+            e.last_sweep = VRAM.sweeps
+        end
+        local dt = SysTime() - (e.t0 or SysTime())
+        if drop == 0 then e.ready = dt elseif drop == e.P then e.pready = dt else e.hready = dt end
+    end
     if cost > (stats.ops.apply or 0) then
         stats.ops.apply = cost
         stats.ops_what.apply = e.ref
@@ -600,8 +694,58 @@ local function flush()
         local e = p.e
         if p.drop < math.min(e.lvl or 99, e.cached or 99) then
             e.cached = p.drop
-            if p.bg and not e.in_hi then applies_bg[#applies_bg + 1] = e else push(applies, e, e.held) end
+            if p.bg and not e.in_hi then applies_bg[#applies_bg + 1] = e else push(applies, e, false, e.held) end
         end
+    end
+end
+
+-- Solid GMOP pack LRU (2 slots, cleared on idle) & Delta base-plane LRU (3 slots, cleared on idle)
+local read_blob, get_base_planes, clear_decode_caches
+do
+    local pack_lru, base_lru = {}, {}
+    read_blob = function(e)
+        local sl = e.slice
+        if not sl then return file.Read(e.blob, "GAME") end
+        local raw
+        for k = 1, #pack_lru do
+            if pack_lru[k].path == e.blob then
+                local hit = table.remove(pack_lru, k)
+                table.insert(pack_lru, 1, hit)
+                raw = hit.raw
+                break
+            end
+        end
+        if not raw then
+            local packed = file.Read(e.blob, "GAME")
+            if not packed then return nil end
+            raw = GMOT.UnpackSolid(packed)
+            table.insert(pack_lru, 1, { path = e.blob, raw = raw })
+            if #pack_lru > 6 then table.remove(pack_lru) end
+        end
+        return raw:sub(sl[1] + 1, sl[1] + sl[2])
+    end
+    get_base_planes = function(base_e)
+        if base_e.planes and base_e.planes.level == 0 and base_e.planes.planes then
+            return base_e.planes.planes
+        end
+        for k = 1, #base_lru do
+            if base_lru[k].e == base_e then
+                local hit = table.remove(base_lru, k)
+                table.insert(base_lru, 1, hit)
+                return hit.planes
+            end
+        end
+        local bdata = read_blob(base_e)
+        if not bdata then error("delta base blob not found") end
+        local bpl = GMOT.DecodePlanes(bdata)
+        table.insert(base_lru, 1, { e = base_e, planes = bpl })
+        if #base_lru > 3 then table.remove(base_lru) end
+        return bpl
+    end
+    clear_decode_caches = function()
+        pack_lru = {}
+        base_lru = {}
+        if GMOT.ClearScratch then GMOT.ClearScratch() end
     end
 end
 
@@ -627,7 +771,7 @@ local function work()
             drop = e.P
         elseif #queue > 0 then
             e = table.remove(queue, 1)
-            if e.P >= 2 and math.min(e.lvl or 99, e.cached or 99) > 1 and not e.half then
+            if e.P >= 2 and math.min(e.lvl or 99, e.cached or 99) > 1 and not e.half and not has(e.name) then
                 -- 2048 and up: the half size first (a quarter of the work), then the full one
                 e.half, drop, again = true, 1, true
             end
@@ -654,6 +798,10 @@ local function work()
             e = nil                     -- nothing left to do for it at this size
         elseif e and has(fname(e, drop)) then
             -- in a GMA mounted from the cache
+            if not e.reused_counted and not e.decoded_this_session then
+                e.reused_counted = true
+                stats.reused = stats.reused + 1
+            end
             if urgent then
                 apply(e, drop)
             else
@@ -666,13 +814,23 @@ local function work()
             step((drop > 0 and "decode/" .. drop .. " " or "decode ") .. e.ref)
             GMOT.where = "start"
             local t0 = SysTime()
-            local data = file.Read(e.blob, "GAME")
-            timed("read", t0)
-            t0 = SysTime()
             local ok, vtf = false, "blob not found"
             background = not urgent
+            local rok, data = pcall(read_blob, e)
+            timed("read", t0)
+            t0 = SysTime()
             local keep = drop > 0 and drop == e.P and e.want_full and planes_kept < 3 and {} or nil
-            if data then ok, vtf = pcall(GMOT.Decode, data, drop, keep or e.planes) end
+            if not rok then
+                ok, vtf = false, data
+            elseif data then
+                if e.base then
+                    local bok, bpl = pcall(get_base_planes, e.base)
+                    if not bok then ok, vtf = false, bpl
+                    else ok, vtf = pcall(GMOT.Decode, data, drop, keep or e.planes, bpl) end
+                else
+                    ok, vtf = pcall(GMOT.Decode, data, drop, keep or e.planes)
+                end
+            end
             background = false
             if keep then
                 e.planes = ok and keep.planes and keep or nil
@@ -696,6 +854,10 @@ local function work()
                 stats.preempted = stats.preempted + 1
             elseif ok and vtf then
                 stats.decoded = stats.decoded + 1
+                e.decoded_this_session = true
+                if drop == 0 then e.full_bytes = #vtf
+                elseif drop == e.P then e.prev_bytes = #vtf
+                else e.half_bytes = #vtf end
                 if #pending == 0 then pending_t0 = SysTime() end
                 pending[#pending + 1] = { e = e, vtf = vtf, drop = drop, bg = not urgent }
                 if urgent then pending_urgent = true end
@@ -719,6 +881,7 @@ local function work()
         end
         if not e and #previews == 0 and #queue == 0 and #applies == 0 and #applies_bg == 0 and #low == 0
                 and #later == 0 then
+            clear_decode_caches()
             idle = true
             doing = ""
             coroutine.yield()
@@ -730,21 +893,70 @@ end
 -- ------------------------------------------------------------------ what is on screen
 local snap, si, next_inv = {}, 1, 0
 local NSUB = {}
-local function sub_materials(e, m, full)
-    local mo = e:GetMaterial()
-    if mo ~= "" then want_material(mo, full) end
+local function sub_materials(e, m, full, front)
+    if e.GetMaterial then
+        local mo = e:GetMaterial()
+        if mo and mo ~= "" then want_material(mo, full, nil, front) end
+    end
     local n = NSUB[m]
     if not n then
-        n = math.min(#(e:GetMaterials() or {}), 32)
+        n = math.min(#(e.GetMaterials and e:GetMaterials() or {}), 32)
         NSUB[m] = n
     end
-    for s = 0, n - 1 do
-        local sm = e:GetSubMaterial(s)
-        if sm ~= "" then want_material(sm, full) end
+    if e.GetSubMaterial then
+        for s = 0, n - 1 do
+            local sm = e:GetSubMaterial(s)
+            if sm and sm ~= "" then want_material(sm, full, nil, front) end
+        end
     end
 end
 
+-- Immediate pre-warm for newly spawned vehicles/props/weapons and equipped viewmodels.
+-- Returns true once at least one model/viewmodel was discovered (else caller retries next Think).
+local function prewarm_ent(ent, is_held, front)
+    if not IsValid(ent) then return false end
+    local got = false
+    local m = ent.GetModel and ent:GetModel()
+    if type(m) == "string" and m ~= "" then
+        local full = is_held
+        if not full then
+            local ply = LocalPlayer()
+            local eye = EyePos and EyePos()
+            if eye and ent.BoundingRadius and ent.WorldSpaceCenter then
+                local fov = IsValid(ply) and ply.GetFOV and ply:GetFOV() or 75
+                local scale = ScrH() / (2 * math.tan(math.rad(math.Clamp(fov, 10, 170)) / 2))
+                full = needs_full(ent, eye, scale)
+            else
+                full = true
+            end
+        end
+        want_model(m, ent, full, is_held, front)
+        sub_materials(ent, m, full, front)
+        got = true
+    end
+    if isstring(ent.ViewModel) and ent.ViewModel ~= "" then
+        want_model(ent.ViewModel, nil, true, is_held, true)
+        got = true
+    end
+    if isstring(ent.WorldModel) and ent.WorldModel ~= "" then
+        want_model(ent.WorldModel, nil, is_held, is_held, front)
+        got = true
+    end
+    if got then stats.prewarmed = stats.prewarmed + 1 end
+    return got
+end
+
 local function scan(now)
+    VRAM.scan_now = now
+    -- Retry entities whose GetModel() was not yet networked on tick 0 of OnEntityCreated
+    local pend = VRAM.pending_ents
+    if #pend > 0 then
+        VRAM.pending_ents = {}
+        for i = 1, #pend do
+            local pe = pend[i]
+            if IsValid(pe) then prewarm_ent(pe, false, true) end
+        end
+    end
     local ply = LocalPlayer()
     local eye = EyePos()
     local fov = IsValid(ply) and ply:GetFOV() or 75
@@ -758,7 +970,7 @@ local function scan(now)
                     want_model(m, x, true, true)
                     sub_materials(x, m, true)
                 end
-                if isstring(x.ViewModel) then want_model(x.ViewModel) end
+                if isstring(x.ViewModel) then want_model(x.ViewModel, nil, true, true, true) end
             end
         end
         if now >= next_inv then
@@ -766,14 +978,14 @@ local function scan(now)
             for _, ww in ipairs(ply:GetWeapons()) do
                 if IsValid(ww) then
                     want_model(ww:GetModel(), ww)
-                    if isstring(ww.ViewModel) then want_model(ww.ViewModel) end
+                    if isstring(ww.ViewModel) then want_model(ww.ViewModel, nil, true, false, true) end
                     if isstring(ww.WorldModel) then want_model(ww.WorldModel) end
                 end
             end
         end
     end
     -- a slice of the other entities per frame (models, material overrides, sub-materials set by the server)
-    if si > #snap then snap, si = ents.GetAll(), 1 end
+    if si > #snap then snap, si = ents.GetAll(), 1; VRAM.sweeps = VRAM.sweeps + 1 end
     local last = math.min(#snap, si + 63)
     for k = si, last do
         local e = snap[k]
@@ -1011,9 +1223,12 @@ end
 --              models = { [model] = { i, ... } } }; class: see texture_stream.classify()
 local function index(man)
     local list = {}
+    local slices = man.slices
+    local deps = man.deps
     for i, t in ipairs(man.tex or {}) do
         local e = { slug = man.slug, i = i, blob = t[1], ref = t[2], side = t[3] or 0, refs = t[4] or {}, cls = t[5] or 0,
-                    name = "gmot/" .. man.slug .. "/" .. i, name_p = "gmot/" .. man.slug .. "/" .. i .. "_p" }
+                    name = "gmot/" .. man.slug .. "/" .. i, name_p = "gmot/" .. man.slug .. "/" .. i .. "_p",
+                    slice = slices and (slices[i] or slices[tostring(i)]) or nil }
         local P, s = 0, e.side
         while s > PREVIEW do s = s / 2; P = P + 1 end
         e.P = P                         -- levels between the full size and the preview
@@ -1025,6 +1240,12 @@ local function index(man)
             local l = BYMAT[e.refs[j]]
             if not l then l = {}; BYMAT[e.refs[j]] = l end
             l[#l + 1] = e
+        end
+    end
+    if deps then
+        for idx_s, base_i in pairs(deps) do
+            local idx, bi = tonumber(idx_s), tonumber(base_i)
+            if idx and bi and list[idx] and list[bi] then list[idx].base = list[bi] end
         end
     end
     for model, ids in pairs(man.models or {}) do
@@ -1046,6 +1267,89 @@ end
 
 for _, man in ipairs(GMOT.Manifests) do index(man) end   -- registered by an older core
 
+-- Distance-aware VRAM tier manager: when resident VTF bytes exceed gmot_vram_mb, gracefully demote
+-- long-unseen >=1024px textures back to their already-mounted 512px preview (_p.vtf). Nearby/held
+-- objects stay 100% full-res, and returning close re-promotes instantaneously with 0 decodes.
+local function vram_sweep(now)
+    local lim_mb = vram_mb:GetInt()
+    if lim_mb <= 0 then return end
+    local limit = lim_mb * 1048576
+    if VRAM.bytes <= limit then return end
+    if now < VRAM.next_sweep then return end
+    VRAM.next_sweep = now + 2.0
+
+    for nm, ts in pairs(VRAM.model_t) do
+        local l = BYMODEL[nm]
+        if l then
+            for k = 1, #l do
+                local e = l[k]
+                if ts > (e.last_full or 0) then e.last_full = ts end
+                e.last_sweep = VRAM.sweeps
+            end
+        end
+        VRAM.model_t[nm] = nil
+    end
+    for k, ts in pairs(VRAM.mat_t) do
+        local l = BYMAT[k]
+        if l then
+            for j = 1, #l do
+                local e = l[j]
+                if ts > (e.last_full or 0) then e.last_full = ts end
+                e.last_sweep = VRAM.sweeps
+            end
+        end
+        local e = BYREF[k]
+        if e then
+            if ts > (e.last_full or 0) then e.last_full = ts end
+            e.last_sweep = VRAM.sweeps
+        end
+        VRAM.mat_t[k] = nil
+    end
+
+    local active_held = {}
+    local ply = LocalPlayer()
+    if IsValid(ply) then
+        for _, x in ipairs({ ply.GetActiveWeapon and ply:GetActiveWeapon() or nil,
+                             ply.GetViewModel and ply:GetViewModel() or nil,
+                             ply.GetHands and ply:GetHands() or nil }) do
+            if IsValid(x) then
+                local m = x.GetModel and x:GetModel()
+                if type(m) == "string" and m ~= "" then
+                    local nm = VRAM.norm_m[m]
+                    if not nm then nm = norm_model(m); VRAM.norm_m[m] = nm end
+                    local l = BYMODEL[nm]
+                    if l then for k = 1, #l do active_held[l[k]] = true end end
+                end
+            end
+        end
+    end
+
+    local target = limit * 0.85
+    local idle_s = VRAM.idle_s
+    local cur_sw = VRAM.sweeps
+    local cands = {}
+    for _, e in ipairs(ENTRIES) do
+        if e.P >= 1 and e.lvl and e.lvl < e.P and not e.held and not active_held[e]
+                and not e.demoted and has(e.name_p)
+                and (now - (e.last_full or 0)) >= idle_s
+                and (cur_sw - (e.last_sweep or 0)) >= 2 then
+            cands[#cands + 1] = e
+        end
+    end
+    if #cands == 0 then return end
+    table.sort(cands, function(a, b) return (a.last_full or 0) < (b.last_full or 0) end)
+
+    local did_demote = false
+    for k = 1, math.min(#cands, 4) do
+        if VRAM.bytes <= target then break end
+        apply(cands[k], cands[k].P, false, true)
+        did_demote = true
+    end
+    if did_demote then
+        for m in pairs(SEEN_IMAT) do SEEN_IMAT[m] = nil end
+    end
+end
+
 local co
 local started = false
 local function ensure_started()
@@ -1054,12 +1358,38 @@ local function ensure_started()
     local ok, err = pcall(cache_start)
     if not ok then print("[GMOT] cache: " .. tostring(err)) end
 end
+hook.Add("OnEntityCreated", "gmot_stream", function(ent)
+    if not IsValid(ent) then return end
+    local is_held = false
+    if ent.IsWeapon and ent:IsWeapon() then
+        local ply = LocalPlayer()
+        if IsValid(ply) and ent.GetOwner and ent:GetOwner() == ply then
+            is_held = (ply.GetActiveWeapon and ply:GetActiveWeapon() == ent) or false
+        end
+    end
+    if not prewarm_ent(ent, is_held, true) then
+        local pend = VRAM.pending_ents
+        if #pend < 64 then pend[#pend + 1] = ent end
+    end
+end)
+hook.Add("PlayerSwitchWeapon", "gmot_stream", function(ply, _, newWep)
+    if ply ~= LocalPlayer() then return end
+    if IsValid(newWep) then prewarm_ent(newWep, true, true) end
+    if IsValid(ply) then
+        local vm = ply.GetViewModel and ply:GetViewModel()
+        if IsValid(vm) then prewarm_ent(vm, true, true) end
+        local hands = ply.GetHands and ply:GetHands()
+        if IsValid(hands) then prewarm_ent(hands, true, true) end
+    end
+end)
 hook.Add("Think", "gmot_stream", function()
     ensure_started()
     local now = SysTime()
+    VRAM.scan_now = now
     did = ""
     local ok_scan, err_scan = pcall(scan, now)
     look_some(4)
+    pcall(vram_sweep, now)
     timed("scan", now)
     local t_scan = SysTime() - now
     if not ok_scan and not stats.scan_error then
@@ -1145,6 +1475,20 @@ local function on_map()
     if sky ~= "" then
         for _, side in ipairs({ "bk", "dn", "ft", "lf", "rt", "up" }) do want_material("skybox/" .. sky .. side) end
     end
+    -- proactively pre-warm held and carried weapon viewmodels before the loading screen clears
+    local ply = LocalPlayer()
+    if IsValid(ply) then
+        for _, x in ipairs({ ply.GetActiveWeapon and ply:GetActiveWeapon() or nil,
+                             ply.GetViewModel and ply:GetViewModel() or nil,
+                             ply.GetHands and ply:GetHands() or nil }) do
+            if IsValid(x) then prewarm_ent(x, true, true) end
+        end
+        if ply.GetWeapons then
+            for _, ww in ipairs(ply:GetWeapons() or {}) do
+                if IsValid(ww) then prewarm_ent(ww, false, true) end
+            end
+        end
+    end
     -- what the map needs and an earlier session left decoded goes up now, behind the loading screen
     local t_end = SysTime() + 0.75
     while #applies > 0 and SysTime() < t_end do apply_next(applies) end
@@ -1172,8 +1516,10 @@ concommand.Add("gmot_status", function()
             slug, s.n, s.full, s.preview, s.waiting, s.failed))
     end
     print(string.format("[GMOT] queues: screen %d+%d, named %d, background %d, to show %d+%d; decoded %d (%.1f s), "
-        .. "from the cache %d, mounts %d, failed %d, worst frame %.0f ms (%s)", #previews, #queue, #low, #later,
+        .. "from the cache %d, mounts %d, failed %d, prewarmed %d, VRAM %.1f/%d MB (demoted %d, repromoted %d), "
+        .. "worst frame %.0f ms (%s)", #previews, #queue, #low, #later,
         #applies, #applies_bg, stats.decoded, stats.decode_s, stats.reused, stats.mounts, stats.failed,
+        stats.prewarmed, VRAM.bytes / 1048576, vram_mb:GetInt(), stats.demoted, stats.repromoted,
         stats.worst * 1000, stats.worst_what))
     if (stats.prefetch_left or 0) > 0 then
         print(string.format("[GMOT] %d textures left out of the background prefetch (gmot_prefetch_mb %d): "

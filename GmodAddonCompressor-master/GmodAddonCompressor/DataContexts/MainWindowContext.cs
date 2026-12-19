@@ -78,6 +78,7 @@ namespace GmodAddonCompressor.DataContexts
         private int _compressModeIndex = 0;
         private bool _compressMagickUseAggressivePng = false;
         private bool _compressPngLossless = false;
+        private bool _compressPngQualityGuarded = false;
         private uint _imageSkipWidth = 0;
         private uint _imageSkipHeight = 0;
         private int _wavRate = 22050;
@@ -137,7 +138,9 @@ namespace GmodAddonCompressor.DataContexts
         private string[] _wavOptimizationList = new string[]
         {
             "Manual",
-            "Adaptativo conservador"
+            "Adaptativo conservador",
+            "Stream",
+            "Stream compacto"
         };
         private int[] _audioBitrateList = new int[]
         {
@@ -496,9 +499,27 @@ namespace GmodAddonCompressor.DataContexts
             {
                 _compressPngLossless = value;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(CompressPngQualityGuardedEnabled));
                 OnPropertyChanged(nameof(CompressModeRoutingText));
             }
         }
+
+        /// <summary>
+        /// Opt-in quality-guarded 256-colour PNG palette (--quality-guarded) on top of pnglossless;
+        /// strictly lossless by default.
+        /// </summary>
+        public bool CompressPngQualityGuarded
+        {
+            get { return _compressPngQualityGuarded; }
+            set
+            {
+                _compressPngQualityGuarded = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(CompressModeRoutingText));
+            }
+        }
+
+        public bool CompressPngQualityGuardedEnabled => _compressPNG && _compressPngLossless;
 
         public string CompressModeDescriptionText =>
             CompressModeIsScreen
@@ -533,31 +554,36 @@ namespace GmodAddonCompressor.DataContexts
         {
             get
             {
-                const string losslessPng = "PNG: sem perda (mesmos pixels, mesmo tamanho de imagem).";
+                string losslessPng = CompressPngQualityGuarded
+                    ? "PNG: qualidade garantida (paleta 256 cores validada por PSNR/SSIM, com fallback sem perda)."
+                    : "PNG: sem perda (mesmos pixels, mesmo tamanho de imagem).";
                 string pngText = CompressPngLossless
                     ? losslessPng
                     : (CompressModeIsMagick || CompressModeIsMagickPlus) && CompressMagickUseAggressivePng
                     ? "PNG: ImageMagick agressivo (q256), com o Clássico se falhar."
                     : "PNG: Clássico.";
+                string audioText = CompressWAV && WavOptimizationIsStream
+                    ? $"Sons: stream ({AudioStreamProfileName})."
+                    : "Sons: Clássico.";
 
                 if (CompressModeIsScreen)
                     return CompressPngLossless
-                        ? $"VTF: motor Padrão, perfil {CompressScreenProfileName}. VTF fora de DXT ou sem mipmaps usam o Clássico. {losslessPng} JPG, sons e Lua usam o Clássico."
-                        : $"VTF: motor Padrão, perfil {CompressScreenProfileName}. VTF fora de DXT ou sem mipmaps usam o Clássico. PNG, JPG, sons e Lua usam o Clássico.";
+                        ? $"VTF: motor Padrão, perfil {CompressScreenProfileName}. VTF fora de DXT ou sem mipmaps usam o Clássico. {losslessPng} {audioText} JPG e Lua usam o Clássico."
+                        : $"VTF: motor Padrão, perfil {CompressScreenProfileName}. VTF fora de DXT ou sem mipmaps usam o Clássico. PNG, JPG e Lua usam o Clássico. {audioText}";
 
                 if (CompressModeIsMaximum)
                     return CompressPngLossless
-                        ? $"VTF: lote Maximum (VTF universal) com checagens de qualidade por nível. {losslessPng} Os outros tipos usam o Clássico."
-                        : "VTF: lote Maximum (VTF universal) com checagens de qualidade por nível. Os outros tipos usam o Clássico.";
+                        ? $"VTF: lote Maximum (VTF universal) com checagens de qualidade por nível. {losslessPng} {audioText} Os outros tipos usam o Clássico."
+                        : $"VTF: lote Maximum (VTF universal) com checagens de qualidade por nível. {audioText} Os outros tipos usam o Clássico.";
 
                 if (CompressModeIsMagickPlus)
-                    return $"VTF: Magick e depois conversão exata BC3→BC1 quando o alpha não é usado. {pngText} JPG, sons e Lua usam o Clássico.";
+                    return $"VTF: Magick e depois conversão exata BC3→BC1 quando o alpha não é usado. {pngText} {audioText} JPG e Lua usam o Clássico.";
 
                 if (CompressModeIsMagick)
-                    return $"VTF: mesmo caminho do Clássico. {pngText} JPG, sons e Lua usam o Clássico.";
+                    return $"VTF: mesmo caminho do Clássico. {pngText} {audioText} JPG e Lua usam o Clássico.";
 
-                return CompressPngLossless
-                    ? $"{losslessPng} Os outros tipos marcados usam o Clássico."
+                return CompressPngLossless || (CompressWAV && WavOptimizationIsStream)
+                    ? $"{(CompressPngLossless ? losslessPng + " " : string.Empty)}{(CompressWAV && WavOptimizationIsStream ? audioText + " " : string.Empty)}Os outros tipos marcados usam o Clássico."
                     : "Todos os tipos marcados usam o Clássico.";
             }
         }
@@ -760,6 +786,7 @@ namespace GmodAddonCompressor.DataContexts
             {
                 _compressPNG = value;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(CompressPngQualityGuardedEnabled));
             }
         }
 
@@ -841,10 +868,34 @@ namespace GmodAddonCompressor.DataContexts
             get { return _wavOptimizationIndex; }
             set
             {
-                _wavOptimizationIndex = value;
+                _wavOptimizationIndex = value < 0 || value >= _wavOptimizationList.Length ? 0 : value;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(WavOptimizationIsStream));
+                OnPropertyChanged(nameof(AudioStreamProfileName));
+                OnPropertyChanged(nameof(WavManualSettingsVisibility));
+                OnPropertyChanged(nameof(WavOptimizationHint));
+                OnPropertyChanged(nameof(CompressModeRoutingText));
             }
         }
+
+        public bool WavOptimizationIsStream => _wavOptimizationIndex == 2 || _wavOptimizationIndex == 3;
+
+        public string? AudioStreamProfileName => _wavOptimizationIndex switch
+        {
+            2 => "ultra_clean",
+            3 => "balanced",
+            _ => null
+        };
+
+        public Visibility WavManualSettingsVisibility => WavOptimizationIsStream ? Visibility.Collapsed : Visibility.Visible;
+
+        public string WavOptimizationHint => _wavOptimizationIndex switch
+        {
+            2 => "Stream (Ultra-Clean): loops e estéreo em formato compacto decodificado no jogo, mono curto em Vorbis nativo e OGG/MP3 verificados por qualidade perceptual.",
+            3 => "Stream compacto (Balanced): mesma arquitetura de stream com compressão perceptual mais forte, preservando loops e compatibilidade.",
+            1 => "Adaptativo conservador: usa os valores abaixo como referência e só troca um som quando ele fica menor sem piorar.",
+            _ => "Manual: usa exatamente os valores abaixo. Adaptativo usa esses valores como referência e só troca um som quando ele fica menor sem piorar."
+        };
 
         public int Mp3RateIndex
         {
@@ -1492,6 +1543,7 @@ namespace GmodAddonCompressor.DataContexts
             OnPropertyChanged(nameof(CompressOggProfileVisibility));
             OnPropertyChanged(nameof(CompressAnyAudioProfileVisibility));
             OnPropertyChanged(nameof(CompressNoAudioProfileVisibility));
+            OnPropertyChanged(nameof(CompressModeRoutingText));
         }
 
         public void OnPropertyChanged([CallerMemberName] string? propertyName = null)

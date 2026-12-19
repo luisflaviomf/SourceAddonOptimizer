@@ -1,11 +1,11 @@
 """Models "Tela" profile "stream": compressed original geometry drawn by a Lua runtime.
 
-A streamed model keeps its MDL (bones, bodygroups, attachments, physics) with a coarse stand-in mesh
-(~2% of the triangles, what the engine draws for shadows, far away and as fallback). Its full LOD0
-geometry is stored compressed (GMOS, encoder.py) in data_static/gmo/, and lua/autorun/client/
+A streamed model keeps its MDL (bones, bodygroups, attachments, physics) with a silhouette-aware lean
+coarse stand-in mesh (what the engine draws for shadows, far away and as fallback). Its full LOD0
+geometry is stored compressed (GMOS v9, encoder.py) in data_static/gmo/, and lua/autorun/client/
 gmo_stream_<addon>.lua (runtime.lua + manifest) decodes it into IMeshes and draws them in place of the
 model with the engine's own lighting (one-triangle light probe per entity), skins, bodygroups,
-(sub)materials, colour, translucency and flashlights. See docs/modelos-stream-2026-11-08.md.
+(sub)materials, colour, translucency, flashlights, and bullet marks.
 """
 from __future__ import annotations
 
@@ -17,10 +17,9 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
 PROBE_NAME = "probe_v1"
-DEFAULT_MIN_BYTES = 20_000          # smaller models are not worth a stream
+DEFAULT_MIN_BYTES = 4_000           # stream all rigid models >= 4 KB (incl. wheels & small props)
 DEFAULT_ALWAYS_BYTES = 400_000      # models at least this big are always streamed (when eligible)
-# models drawn all the time in numbers (vehicle wheels) stay ordinary models unless big
-DEFAULT_KEEP = r"wheel|tire|tyre|^(fw|rw|wh)\.mdl$"
+DEFAULT_KEEP = ""                   # GMOS v9 streams wheels cleanly at full crisp geometry & tangents!
 COARSE_RATIO = 0.02
 
 
@@ -40,11 +39,13 @@ def wants_stream(rel_model: str, size: int, min_bytes: int = DEFAULT_MIN_BYTES,
         return True
     if size < min_bytes:
         return False
-    return not re.search(keep, Path(rel_model).name.lower())
+    if keep:
+        return not re.search(keep, Path(rel_model).name.lower())
+    return True
 
 
 def stream_model(mdl: Path, rel_model: str, out_root: Path, resolver, ratio: float = COARSE_RATIO,
-                 ext: str = ".dat"):
+                 ext: str = ".dat", pool_plan: dict | None = None):
     """Encode mdl (original files) into out_root/<stream_name> and return the coarse stand-in bytes
     (mdl, vvd, vtx) and stream size. Raises ValueError when the model cannot be streamed."""
     from model_screen.binary import rewrite_model_bytes
@@ -52,9 +53,9 @@ def stream_model(mdl: Path, rel_model: str, out_root: Path, resolver, ratio: flo
     ok, why = encoder.eligible(mdl)
     if not ok:
         raise ValueError(why)
-    data = encoder.encode(mdl, resolver)
+    data = encoder.encode(mdl, resolver, pool_plan=pool_plan)
     tris = coarse.coarse_tris(mdl, ratio)
-    m, v, x, _ = rewrite_model_bytes(mdl, tris, drop_tangents=True)
+    m, v, x, _ = rewrite_model_bytes(mdl, tris, drop_tangents=False)
     target = out_root / stream_name(rel_model, ext)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
@@ -72,24 +73,27 @@ def write_runtime(out_root: Path, manifest: dict, addon_name: str) -> list[Path]
         dst = probe_dir / (PROBE_NAME + ext)
         shutil.copyfile(PACKAGE / "probe" / (PROBE_NAME + ext), dst)
         written.append(dst)
-    # its material: lit and bumped like typical model materials (the engine picks the lighting path from
-    # the model's own materials; an unlit or flat probe would not set the state the IMeshes need)
     for name in (PROBE_NAME + ".vmt", PROBE_NAME + "_normal.vtf"):
         dst = out_root / "materials" / "gmo_stream" / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PACKAGE / "probe" / name, dst)
         written.append(dst)
     slug = hashlib.sha1(addon_name.lower().encode("utf-8")).hexdigest()[:10]
+    # Keep the AddCSLuaFile client script permanently well under srcds's hard 64 KB LZMA ceiling
+    # by storing the model->stream manifest JSON in data_static/gmo/ (packed in .gma, read via GAME).
+    man_ext = next((Path(v).suffix for v in manifest.values() if Path(v).suffix), ".dat")
+    man_rel = f"{STREAM_DIR}/m_{slug}{man_ext}"
+    man_path = out_root / man_rel
+    man_path.parent.mkdir(parents=True, exist_ok=True)
+    man_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8", newline="\n")
+    written.append(man_path)
     lua = out_root / "lua" / "autorun" / "client" / f"gmo_stream_{slug}.lua"
     lua.parent.mkdir(parents=True, exist_ok=True)
     body = (PACKAGE / "runtime.lua").read_text(encoding="utf-8")
     text = ("-- streamed models of this addon (GMod Addon Optimizer, merged into the shared GMOS runtime)\n"
-            "GMOS_PENDING_MANIFEST = util.JSONToTable([[" + json.dumps(manifest, sort_keys=True) + "]])\n" + body)
+            f'GMOS_PENDING_MANIFEST_PATH = "{man_rel}"\n' + body)
     lua.write_text(text, encoding="utf-8", newline="\n")
     written.append(lua)
-    # the server's part of the bullet marks: the game's own marks do not show on streamed models, so the
-    # server tells the clients where bullets stopped on them (server.lua, loaded once however many optimized
-    # addons carry it)
     sv = out_root / "lua" / "autorun" / "server" / f"gmo_stream_sv_{slug}.lua"
     sv.parent.mkdir(parents=True, exist_ok=True)
     sv.write_text("-- streamed models of this addon (GMod Addon Optimizer): see the text below\n"

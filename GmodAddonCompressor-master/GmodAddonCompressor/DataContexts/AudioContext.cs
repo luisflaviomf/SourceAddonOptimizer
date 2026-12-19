@@ -11,7 +11,9 @@ namespace GmodAddonCompressor.DataContexts
         internal enum WavOptimizationKind
         {
             Manual = 0,
-            AdaptiveConservative = 1
+            AdaptiveConservative = 1,
+            StreamUltraClean = 2,
+            StreamBalanced = 3
         }
 
         private const int MinSampleRate = 11025;

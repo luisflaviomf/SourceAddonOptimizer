@@ -286,12 +286,14 @@ namespace GmodAddonCompressor.DataContexts
         // ---------- Personalizado ----------
         private string _customModels = "stream";
         private string _customTextures = "stream";
-        private string _customSounds = "adaptive";
+        private string _customSounds = "stream";
         private int _customWavRateIndex = 1;
         private int _customWavChannelsIndex = 1;
         private int _customWavCodecIndex;
         private bool _customLua;
         private bool _customPng = true;
+        private bool _customPngQualityGuarded = true;
+        private string _customPngMode = "guarded";
 
         public string CustomModels { get => _customModels; set { _customModels = value ?? WizardProfiles.None; RaiseCustom(); } }
         public string CustomTextures { get => _customTextures; set { _customTextures = value ?? WizardProfiles.None; RaiseCustom(); } }
@@ -300,11 +302,43 @@ namespace GmodAddonCompressor.DataContexts
         public int CustomWavChannelsIndex { get => _customWavChannelsIndex; set { _customWavChannelsIndex = value; RaiseCustom(); } }
         public int CustomWavCodecIndex { get => _customWavCodecIndex; set { _customWavCodecIndex = value; RaiseCustom(); } }
         public bool CustomLua { get => _customLua; set { _customLua = value; RaiseCustom(); } }
-        public bool CustomPng { get => _customPng; set { _customPng = value; RaiseCustom(); } }
+        public string CustomPngMode
+        {
+            get => _customPngMode;
+            set
+            {
+                _customPngMode = value ?? WizardProfiles.None;
+                _customPng = _customPngMode != WizardProfiles.None;
+                _customPngQualityGuarded = _customPngMode == "guarded";
+                RaiseCustom();
+            }
+        }
+        public bool CustomPng
+        {
+            get => _customPng;
+            set
+            {
+                _customPng = value;
+                _customPngMode = !value ? WizardProfiles.None : (_customPngQualityGuarded ? "guarded" : "lossless");
+                RaiseCustom();
+            }
+        }
+        public bool CustomPngQualityGuarded
+        {
+            get => _customPngQualityGuarded;
+            set
+            {
+                _customPngQualityGuarded = value;
+                if (_customPng)
+                    _customPngMode = value ? "guarded" : "lossless";
+                RaiseCustom();
+            }
+        }
 
         public string CustomModelsHint => WizardProfiles.Find(WizardProfiles.ModelChoices, _customModels).Description;
         public string CustomTexturesHint => WizardProfiles.Find(WizardProfiles.TextureChoices, _customTextures).Description;
         public string CustomSoundsHint => WizardProfiles.Find(WizardProfiles.SoundChoices, _customSounds).Description;
+        public string CustomPngHint => WizardProfiles.Find(WizardProfiles.PngChoices, _customPngMode).Description;
         public bool ShowCustomManualWav => _customSounds == "manual";
         public string[] WavRates => WizardProfiles.WavRates;
         public string[] WavChannels => WizardProfiles.WavChannels;
@@ -316,7 +350,7 @@ namespace GmodAddonCompressor.DataContexts
         /// <summary>What the run will apply: a preset profile, or the Personalizado chips.</summary>
         public WizardSettings CurrentSettings() => IsCustom
             ? WizardProfiles.ForCustom(_customModels, _customTextures, _customSounds,
-                _customWavRateIndex, _customWavChannelsIndex, _customWavCodecIndex, _customLua, _customPng)
+                _customWavRateIndex, _customWavChannelsIndex, _customWavCodecIndex, _customLua, _customPng, _customPngQualityGuarded)
             : WizardProfiles.For(_profile);
 
         private void RaiseCustom()
@@ -325,6 +359,7 @@ namespace GmodAddonCompressor.DataContexts
             {
                 nameof(CustomModels), nameof(CustomTextures), nameof(CustomSounds), nameof(CustomWavRateIndex),
                 nameof(CustomWavChannelsIndex), nameof(CustomWavCodecIndex), nameof(CustomLua), nameof(CustomPng),
+                nameof(CustomPngMode), nameof(CustomPngQualityGuarded), nameof(CustomPngHint),
                 nameof(CustomModelsHint), nameof(CustomTexturesHint), nameof(CustomSoundsHint), nameof(ShowCustomManualWav)
             })
                 OnPropertyChanged(name);

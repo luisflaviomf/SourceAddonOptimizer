@@ -76,5 +76,6 @@ namespace GmodAddonCompressor.Models
         public int? CompressModeIndex { get; set; }
         public bool? CompressMagickUseAggressivePng { get; set; }
         public bool? CompressPngLossless { get; set; }
+        public bool? CompressPngQualityGuarded { get; set; }
     }
 }
