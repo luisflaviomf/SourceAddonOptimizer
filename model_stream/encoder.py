@@ -36,13 +36,16 @@ from texlab.source_model import _read_mdl
 VERSION = 10               # 10: GMOS v10 (v9 + draw-call collapse + lazy m>0 alt + adaptive LOD1 + VMT tangent skip)
 VERSIONS = (6, 7, 8, 9, 10)  # what the decoders read
 ALWAYS_VISIBLE_BP = 0xFFFF   # canonical bodypart id for single-choice bodyparts (len(models) == 1)
-LOD1_MIN_TRIS = 6000         # emit compact LOD1 section only when m==0 has >= this many triangles
-LOD1_TARGET_RATIO = 0.16
-LOD1_MAX_TRIS = 14000
-LOD1_MIN_TARGET = 1800
-LOD1_POS_Q = 1.0 / 4.0       # 0.25u (~0.14 px at 750u distance)
-LOD1_UV_Q = 1.0 / 256.0
-LOD1_DEADZONE = 3
+LOD1_MIN_TRIS = 12000        # emit compact LOD1 section only on large models (>=12k m0 tris, multi-bone or >=24k)
+LOD1_SINGLE_BONE_MIN_TRIS = 24000
+LOD1_TARGET_RATIO = 0.22
+LOD1_MAX_TRIS = 35000
+LOD1_MIN_TARGET = 3000
+LOD1_MIN_SLOT_TRIS = 64
+LOD1_ABS_ERROR = 0.10        # 0.10 Source units (~2.5 mm) max geometric deviation -> zero interior/headliner poke-through
+LOD1_POS_Q = 1.0 / 16.0      # 0.0625u (~1.6 mm) -> crisp curved panels, zero staircase wobble or sliver flips
+LOD1_UV_Q = 1.0 / 512.0
+LOD1_DEADZONE = 0            # exact octahedral normals -> zero normal-banding / glare corruption
 PART_BYTES = 1 << 20         # max decompressed bytes of one v8/v9 main LZMA part (1 MiB)
 DEF_PART_BYTES = 1 << 19     # max decompressed bytes of one v9 def LZMA part (512 KiB)
 V10_PART_BYTES = 256 << 10   # max decompressed bytes of one v10 LZMA part (256 KiB -> <=6 ms unyielding decompress!)
@@ -955,14 +958,45 @@ def pack(blob: bytes, version: int = VERSION) -> bytes:
             + b"".join(struct.pack("<I", len(p)) + p for p in parts))
 
 
+def _geom_boundary_locks(P_local: np.ndarray, lt: np.ndarray, pos_eps: float = 1.0 / 256.0) -> np.ndarray:
+    """Return a uint8 vertex_lock mask locking true geometric open-boundary & non-manifold seam
+    vertices (welded by 3D position) while letting interior UV/smooth-group seams simplify cleanly.
+    Prevents sawtooth notches, wheel-arch gaps, and panel splits along trunk/door/pillar edges."""
+    nV = len(P_local)
+    if nV == 0 or len(lt) == 0:
+        return np.zeros(nV, np.uint8)
+    Pq = np.round(P_local / pos_eps).astype(np.int64)
+    _, w_of_v = np.unique(Pq, axis=0, return_inverse=True)
+    Tw = w_of_v[lt]
+    edges = np.concatenate([
+        np.sort(Tw[:, [0, 1]], axis=1),
+        np.sort(Tw[:, [1, 2]], axis=1),
+        np.sort(Tw[:, [2, 0]], axis=1),
+    ], axis=0)
+    edges = edges[edges[:, 0] != edges[:, 1]]
+    if len(edges) == 0:
+        return np.zeros(nV, np.uint8)
+    nW = int(w_of_v.max()) + 1
+    keys = edges[:, 0].astype(np.int64) * nW + edges[:, 1].astype(np.int64)
+    ukeys, cnts = np.unique(keys, return_counts=True)
+    bnd = ukeys[cnts != 2]
+    locked_w = np.zeros(nW, dtype=np.uint8)
+    if len(bnd):
+        locked_w[bnd // nW] = 1
+        locked_w[bnd % nW] = 1
+    return locked_w[w_of_v]
+
+
 def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray, oy: np.ndarray,
                      bone: np.ndarray, bones: list[dict], raw_mdl: bytes, paths: list[str], skins: list,
                      meshes: list, slots: list[int], uv_free: list[bool]) -> bytes:
-    """Build a self-contained compact 1-bone rigid LOD1 blob (~16% tris, capped at LOD1_MAX_TRIS,
-    all m==0 geometry collapsed onto root_bone so each material slot draws in a single IMesh/push,
-    zero tangents needed at >550u). Runtime REVISION 10 automatically falls back to multi-bone LOD0
-    whenever an entity opens an exterior pose (doors/hood/trunk/turret) or manipulates non-root bones.
-    Uses exact main_blob header layout so runtime.lua parses it with zero extra parser code."""
+    """Build a self-contained high-fidelity 1-bone rigid LOD1 blob: all m==0 geometry collapsed
+    onto root_bone so each material slot draws in a single IMesh/push at >550u distance.
+    Uses welded geometric-boundary vertex locking + tight ERROR_ABSOLUTE (0.20u, NEVER PRUNE)
+    so roofs, trim, wheel arches, trunk seams, and curved hoods match LOD0 cleanly with zero
+    sawtooth tears, zero deleted panels, and zero interior poke-through.
+    Runtime REVISION 10+ automatically falls back to multi-bone LOD0 whenever an entity opens an
+    exterior pose (doors/hood/trunk/turret) or manipulates non-root bones."""
     from model_screen import meshopt
     from . import coarse
 
@@ -980,17 +1014,52 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
 
     if m0_total < LOD1_MIN_TRIS:
         return b""
+    # Single-bone props/wheels below 24k tris gain zero bone-collapse draw calls from LOD1 -> keep full LOD0
+    if len(bone_tris) <= 1 and m0_total < LOD1_SINGLE_BONE_MIN_TRIS:
+        return b""
 
-    root_bone = max(bone_tris, key=bone_tris.get) if bone_tris else 0
+    # Map each bone to its own independent skeleton root (parent == -1) so multi-root models
+    # (e.g. Car + root with distinct rest/idle transforms on W123, Countach, Touareg) never shift
+    # or detach parts when collapsed for LOD1! Tiny (<32 tri) orphan roots (e.g. digital clock
+    # digits) merge into the major root with the closest pose-to-bone matrix.
+    numbones, boneindex = struct.unpack_from("<ii", raw_mdl, 156)
+    parents = [struct.unpack_from("<ii", raw_mdl, boneindex + i * 216)[1] for i in range(numbones)]
+
+    def _root_of(b: int) -> int:
+        seen = set()
+        while 0 <= b < len(parents) and parents[b] >= 0 and b not in seen:
+            seen.add(b)
+            b = parents[b]
+        return b if 0 <= b < len(bones) else 0
+
+    root_tris: dict[int, int] = defaultdict(int)
+    for bb, cnt in bone_tris.items():
+        root_tris[_root_of(bb)] += cnt
+    primary_root = max(root_tris, key=root_tris.get) if root_tris else 0
+    major_roots = [r for r, c in root_tris.items() if c >= 32] or [primary_root]
+    root_map: dict[int, int] = {}
+    for r in root_tris:
+        if r in major_roots:
+            root_map[r] = r
+        else:
+            ptb_r = bones[r]["ptb"]
+            root_map[r] = min(major_roots, key=lambda mr: float(np.abs(bones[mr]["ptb"] - ptb_r).max()))
 
     slot_uvf = {slots[mi]: uv_free[mi] for mi in range(len(meshes))}
-    buckets: dict[int, list[np.ndarray]] = defaultdict(list)
+    buckets: dict[tuple[int, int], list[np.ndarray]] = defaultdict(list)
     for mi, (key, st, _cnt, t) in enumerate(meshes):
         _b, m_id, _k = key
         if m_id != 0 or not len(t):
             continue
         T = np.asarray(t, np.int64) + st
-        buckets[slots[mi]].append(T)
+        sl = slots[mi]
+        if len(major_roots) == 1:
+            buckets[(major_roots[0], sl)].append(T)
+        else:
+            tb = bone[T[:, 0]]
+            for bb in np.unique(tb):
+                rb = root_map[_root_of(int(bb))]
+                buckets[(rb, sl)].append(T[tb == bb])
 
     target_total = min(LOD1_MAX_TRIS, max(LOD1_MIN_TARGET, int(round(m0_total * LOD1_TARGET_RATIO))))
     ratio = target_total / max(1, m0_total)
@@ -1001,22 +1070,24 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
     Uq_l1 = np.round(U / LOD1_UV_Q).astype(np.int32)
 
     chunks = []
-    for sl, tlist in sorted(buckets.items()):
+    for (rb, sl), tlist in sorted(buckets.items()):
         T = np.concatenate(tlist) if len(tlist) > 1 else tlist[0]
-        if len(T) > 20:
+        if len(T) > LOD1_MIN_SLOT_TRIS:
             verts = np.unique(T)
             lt = np.searchsorted(verts, T)
             P32 = np.ascontiguousarray(P[verts], np.float32)
             A32 = np.ascontiguousarray(np.c_[N[verts], U[verts]], np.float32)
             idx = np.ascontiguousarray(lt, np.uint32).ravel()
+            locks = np.ascontiguousarray(_geom_boundary_locks(P[verts], lt), np.uint8)
             dest = np.zeros_like(idx)
             err = ctypes.c_float(0)
-            tgt = max(8, int(round(len(T) * ratio))) * 3
+            tgt = max(LOD1_MIN_SLOT_TRIS, int(round(len(T) * ratio))) * 3
             nidx = lib.meshopt_simplifyWithAttributes(
                 coarse._ptr(dest, ctypes.c_uint), coarse._ptr(idx, ctypes.c_uint), len(idx),
                 coarse._ptr(P32, ctypes.c_float), len(P32), 12,
                 coarse._ptr(A32, ctypes.c_float), 20, coarse._ptr(wts, ctypes.c_float), 5,
-                None, tgt, 0.06, meshopt.PRUNE, ctypes.byref(err),
+                locks.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
+                tgt, LOD1_ABS_ERROR, meshopt.ERROR_ABSOLUTE, ctypes.byref(err),
             )
             r = dest[:nidx].reshape(-1, 3).astype(np.int64)
             T_s = verts[r] if len(r) else T
@@ -1028,8 +1099,8 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
             continue
         # bit 0 (has_tan) = 0 on LOD1: skips tangent rebuild at >550u distance (uses unit orthogonal tangent)
         fl = (2 if uvf else 0) | ((g_e["norm_mode"] & 3) << 2)
-        g_e.update(b=ALWAYS_VISIBLE_BP, m=0, slot=sl, bone=root_bone, flags=fl, uv_q=LOD1_UV_Q,
-                   ptb=bones[root_bone]["ptb"], ikind=0)
+        g_e.update(b=ALWAYS_VISIBLE_BP, m=0, slot=sl, bone=rb, flags=fl, uv_q=LOD1_UV_Q,
+                   ptb=bones[rb]["ptb"], ikind=0)
         chunks.append(g_e)
 
     if not chunks:

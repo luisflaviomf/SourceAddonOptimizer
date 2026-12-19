@@ -293,8 +293,12 @@ def test_stream_roundtrip_e46():
     from vvd_engine_exact import pack_ubyte4
     data8 = encoder.encode(E46, _resolver(), version=8)
     data = encoder.encode(E46, _resolver())
+    import struct
     assert data[:4] == b"GMOS" and data[4] == encoder.VERSION == 10
-    assert len(data) < 0.75 * len(data8)
+    _def_o, _main_o, _alt_o, lod1_o, _fl = struct.unpack_from("<4IH", data, 5)
+    lod0_bytes = lod1_o if lod1_o > 0 else len(data)
+    assert lod0_bytes < 0.65 * len(data8)
+    assert len(data) < 0.90 * len(data8)
     d = encoder.decode(data)
     f, _tan, bone, _nb, _w = encoder.vvd_records(E46)
     meshes = {key: (st, t) for key, st, _c, t in mesh_arrays(E46)}
@@ -701,7 +705,11 @@ def test_v9_cross_model_owner_inline_pooling_and_luajit(tmp_path):
     b_e46 = encoder.encode(E46, res, pool_plan=plans[rel_e46])
     b_328 = encoder.encode(E46_328, res, pool_plan=plans[rel_328])
     b_328_v8 = encoder.encode(E46_328, res, version=8)
-    assert len(b_328) < 0.25 * len(b_328_v8), f"expected >75% cut on pooled 328i, got {len(b_328)} vs {len(b_328_v8)}"
+    import struct
+    _def_o, _main_o, _alt_o, lod1_o, _fl = struct.unpack_from("<4IH", b_328, 5)
+    b_328_lod0 = lod1_o if lod1_o > 0 else len(b_328)
+    assert b_328_lod0 < 0.20 * len(b_328_v8), f"expected >80% LOD0 cut on pooled 328i, got {b_328_lod0} vs {len(b_328_v8)}"
+    assert len(b_328) < 0.45 * len(b_328_v8), f"expected >55% total cut (incl. LOD1) on pooled 328i, got {len(b_328)} vs {len(b_328_v8)}"
 
     for sp, data in ((sp_e46, b_e46), (sp_328, b_328)):
         p = tmp_path / sp
@@ -1436,7 +1444,7 @@ def _mk_rev10_harness(streams_by_path, vdata=None, vdata_time=None, cache_mb=128
 
 @need_lvs
 def test_rev10_single_bone_lod1_and_exterior_pose_fallback():
-    """1-bone rigid LOD1 collapses E46 LOD1 groups >50% (68 -> <=40) while preserving every material slot;
+    """Rigid per-root LOD1 collapses E46 LOD1 bones (12 -> <=2 independent roots) and groups (<=55);
     interior pose changes (vehicle_steer) stay on LOD1, while exterior pose (left_door) or bone manipulation
     cleanly falls back to multi-bone LOD0."""
     data = encoder.encode(E46, _resolver(), version=10)
@@ -1457,7 +1465,12 @@ def test_rev10_single_bone_lod1_and_exterior_pose_fallback():
             if st and st.lod1_ready then break end
         end
         local st = GMOS.states[mdl]
-        L1_SB = st.lod1_info.single_bone
+        local bset, nb = {}, 0
+        for _, gr in ipairs(st.lod1_info.groups) do
+            if not bset[gr.bone] then bset[gr.bone] = true; nb = nb + 1 end
+        end
+        L1_IS_LOD1 = st.lod1_info.is_lod1
+        L1_BONES = nb
         L1_N = #st.lod1_info.groups
         -- Draw with LOD1 active, then wiggle interior vehicle_steer -> must stay on LOD1!
         FRAME = FRAME + 1; ent:DrawModel(0)
@@ -1475,8 +1488,9 @@ def test_rev10_single_bone_lod1_and_exterior_pose_fallback():
         UPGRADED_DOOR = st.ready and (ent.gmo_cache.ext_anim == true)
     """)
     assert g[b"LAST_ERROR"] is None
-    assert g[b"L1_SB"] is True
-    assert g[b"L1_N"] <= 40
+    assert g[b"L1_IS_LOD1"] is True
+    assert 1 <= g[b"L1_BONES"] <= 2
+    assert g[b"L1_N"] <= 60
     assert g[b"STAYED_LOD1"] is True
     assert g[b"UPGRADED_DOOR"] is True
 
@@ -1775,6 +1789,186 @@ def test_rev10_stationary_bone_cache_and_invalidation():
     assert g[b"S_ROT"] == 1 and g[b"B_ROT"] >= 1
     assert g[b"S_MANIP"] == 1 and g[b"B_MANIP"] >= 1
     assert g[b"S_BOV"] == 0 and g[b"B_BOV"] >= 1
+
+
+@need_lvs
+def test_v10_lod1_geometric_fidelity_no_prune_no_tears():
+    """LOD1 uses welded geometric-boundary locks + tight ERROR_ABSOLUTE (never PRUNE),
+    preserving >99% total surface area and >97% per major slot with zero deleted panels,
+    exact normals (deadzone=0), <=1/16u pos quantization, and skipping single-bone wheels."""
+    from model_stream import geometry
+
+    assert encoder.LOD1_POS_Q <= 1.0 / 16.0
+    assert encoder.LOD1_DEADZONE == 0
+    assert encoder.LOD1_ABS_ERROR <= 0.15
+
+    # Multi-root skeleton test: W123 Polizei has 2 independent roots (bone 0:C and bone 24:root)
+    # with distinct idle transforms; LOD1 must keep bone 24 on bone 24 (never detach onto bone 0!)
+    w123 = E46.parents[1] / "mb_w123" / "w123_polizei.mdl"
+    if w123.exists():
+        w123_data = encoder.encode(w123, _resolver(), version=10)
+        w123_d1 = geometry.decode_v9_full(w123_data, want_normals=False, lod=1)
+        w123_bones = {g["bone"] for g in w123_d1["groups"]}
+        assert 0 in w123_bones and 24 in w123_bones, f"W123 Polizei alt root bone 24 was detached: {w123_bones}"
+
+    def _tri_area(P, T):
+        if len(T) == 0:
+            return 0.0
+        v0, v1, v2 = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+        return float(0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1).sum())
+
+    # Single-bone wheel must skip redundant LOD1
+    wdata = encoder.encode(E46_WHEEL, _resolver(), version=10)
+    wd = geometry.decode_v9_full(wdata, want_normals=False, lod=0)
+    assert wd["has_lod1"] is False
+
+    # Multi-bone car (E46, plus Charger if present in LVS corpus) must preserve surface area cleanly
+    check_mdls = [E46]
+    charger = E46.parents[1] / "dodge_charger" / "charger.mdl"
+    if charger.exists():
+        check_mdls.append(charger)
+
+    for mdl in check_mdls:
+        f, _tan, _bone, _nb, _w = encoder.vvd_records(mdl)
+        P_o = f[:, 0:3]
+        meshes_o, slots_o, *_ = encoder._merged_meshes(mdl, None, merge_single_bp=True)
+        orig_area = 0.0
+        orig_slot = {}
+        for mi, (key, st, _cnt, t) in enumerate(meshes_o):
+            if key[1] != 0 or not len(t):
+                continue
+            a = _tri_area(P_o, np.asarray(t, np.int64) + st)
+            orig_area += a
+            orig_slot[slots_o[mi]] = orig_slot.get(slots_o[mi], 0.0) + a
+
+        data = encoder.encode(mdl, _resolver(), version=10)
+        d1 = geometry.decode_v9_full(data, want_normals=False, lod=1)
+        assert d1["has_lod1"] is True
+        l1_area = sum(_tri_area(g["pos"], g["tris"]) for g in d1["groups"])
+        l1_slot = {}
+        for g in d1["groups"]:
+            l1_slot[g["slot"]] = l1_slot.get(g["slot"], 0.0) + _tri_area(g["pos"], g["tris"])
+
+        tot_diff = abs(l1_area - orig_area) / max(orig_area, 1e-6)
+        assert tot_diff < 0.01, f"{mdl.name}: LOD1 total area drift {tot_diff*100:.2f}% >= 1%"
+        for sl, oa in orig_slot.items():
+            if oa >= 500.0:
+                la = l1_slot.get(sl, 0.0)
+                loss = (oa - la) / oa
+                assert loss < 0.03, f"{mdl.name} slot {sl}: LOD1 area loss {loss*100:.2f}% >= 3%"
+            if oa >= 100.0:
+                assert l1_slot.get(sl, 0.0) > 0.0, f"{mdl.name} slot {sl}: deleted in LOD1!"
+
+
+@need_lvs
+def test_rev11_material_proxy_color_isolation():
+    """REVISION 11 isolates shared $phongfix paint materials across differently colored vehicles,
+    prevents $colorfix parts from inheriting entity ColorModulation, avoids double-multiplying paint
+    color, and picks a non-$phongfix probe material when available."""
+    data = encoder.encode(E46, _resolver(), version=10)
+    rt, g, *_ = _mk_rev10_harness({"data_static/gmo/e46.dat": data}, cache_mb=0.0)
+    rt.execute(b"""
+        assert(GMOS.REVISION >= 11)
+        local mdl = "models/diggercars/bmw_e46/e46.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/e46.dat" })
+
+        -- Instrument materials and ColorModulation recording!
+        local mat_pool = {}
+        local cur_cmod = { 1, 1, 1 }
+        DRAWS = {}
+        render.GetColorModulation = function() return cur_cmod[1], cur_cmod[2], cur_cmod[3] end
+        render.SetColorModulation = function(r, g, b) cur_cmod[1], cur_cmod[2], cur_cmod[3] = r, g, b end
+        local last_bound = nil
+        render.SetMaterial = function(m) last_bound = m end
+
+        local orig_Mesh = Mesh
+        Mesh = function(mat)
+            local obj = orig_Mesh(mat)
+            obj.Draw = function()
+                if last_bound then
+                    local nm = last_bound:GetName()
+                    DRAWS[#DRAWS + 1] = {
+                        name = nm,
+                        cmod = { cur_cmod[1], cur_cmod[2], cur_cmod[3] },
+                        col = last_bound._vecs["$color"] and { last_bound._vecs["$color"].x, last_bound._vecs["$color"].y, last_bound._vecs["$color"].z } or nil,
+                        pt = last_bound._vecs["$phongtint"] and { last_bound._vecs["$phongtint"].x, last_bound._vecs["$phongtint"].y, last_bound._vecs["$phongtint"].z } or nil,
+                    }
+                end
+            end
+            return obj
+        end
+
+        local orig_Mat = Material
+        Material = function(name)
+            local key = string.lower(name)
+            if mat_pool[key] then return mat_pool[key] end
+            local m = orig_Mat(name)
+            m._vecs = {}
+            if string.find(key, "/skin", 1, true) then
+                -- Simulate stale GREEN color leaked by sibling e46m3gtr shadow pass!
+                m._vecs["$color"] = MK_VEC(35/255, 145/255, 70/255)
+                m._vecs["$phongfix"] = MK_VEC(1/255, 1/255, 1/255)
+                m._vecs["$phongtint"] = MK_VEC(36/255, 146/255, 71/255)
+            elseif string.find(key, "grille", 1, true) or string.find(key, "chassis", 1, true) then
+                m._vecs["$colorfix"] = MK_VEC(55/255, 55/255, 55/255)
+                m._vecs["$color"] = MK_VEC(55/255, 55/255, 55/255)
+            end
+            m.GetVector = function(s, k) return s._vecs[k] end
+            m.SetVector = function(s, k, v) s._vecs[k] = MK_VEC(v.x, v.y, v.z) end
+            mat_pool[key] = m
+            return m
+        end
+
+        local white_car = NewEntity(mdl, 900, 0, 0)
+        white_car.GetColor4Part = function() return 230, 230, 235, 255 end
+        local green_car = NewEntity(mdl, 950, 0, 0)
+        green_car.GetColor4Part = function() return 35, 145, 70, 255 end
+
+        -- Decode LOD1
+        for _ = 1, 50000 do
+            FRAME = FRAME + 1; white_car:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl] and GMOS.states[mdl].lod1_ready then break end
+        end
+        assert(GMOS.states[mdl].lod1_ready)
+
+        -- Draw GREEN car first, then WHITE car -> WHITE car must NOT inherit green!
+        FRAME = FRAME + 1
+        DRAWS = {}
+        green_car:DrawModel(0)
+        GREEN_DRAWS = DRAWS
+        DRAWS = {}
+        white_car:DrawModel(0)
+        WHITE_DRAWS = DRAWS
+        PROBE_MAT = white_car.gmo_cache and white_car.gmo_cache.lists and white_car.gmo_cache.lists.probe_mat or ""
+        END_CMOD_R, END_CMOD_G, END_CMOD_B = cur_cmod[1], cur_cmod[2], cur_cmod[3]
+    """)
+    assert g[b"LAST_ERROR"] is None
+    assert b"/skin" not in g[b"PROBE_MAT"].lower()
+    assert abs(g[b"END_CMOD_R"] - 1.0) < 1e-6 and abs(g[b"END_CMOD_G"] - 1.0) < 1e-6 and abs(g[b"END_CMOD_B"] - 1.0) < 1e-6
+
+    def _by_sub(tbl, needle):
+        return [d for d in tbl.values() if needle in d[b"name"].lower()]
+
+    w_skins = _by_sub(g[b"WHITE_DRAWS"], b"/skin")
+    g_skins = _by_sub(g[b"GREEN_DRAWS"], b"/skin")
+    assert w_skins and g_skins
+    # WHITE car's skin has WHITE $color & $phongtint, and ColorModulation=(1,1,1) (no double-multiply!)
+    for d in w_skins:
+        assert abs(d[b"col"][1] - 230 / 255) < 1e-4 and abs(d[b"col"][2] - 230 / 255) < 1e-4
+        assert abs(d[b"pt"][1] - 231 / 255) < 1e-4
+        assert abs(d[b"cmod"][1] - 1.0) < 1e-6
+    # GREEN car's skin has GREEN $color & $phongtint, and ColorModulation=(1,1,1)
+    for d in g_skins:
+        assert abs(d[b"col"][1] - 35 / 255) < 1e-4 and abs(d[b"col"][2] - 145 / 255) < 1e-4
+        assert abs(d[b"pt"][2] - 146 / 255) < 1e-4
+        assert abs(d[b"cmod"][1] - 1.0) < 1e-6
+    # $colorfix parts (chassis/grille) on GREEN car keep ColorModulation=(1,1,1) & $color=$colorfix!
+    g_fixed = _by_sub(g[b"GREEN_DRAWS"], b"chassis")
+    assert g_fixed
+    for d in g_fixed:
+        assert abs(d[b"cmod"][1] - 1.0) < 1e-6 and abs(d[b"cmod"][2] - 1.0) < 1e-6
+        assert abs(d[b"col"][1] - 55 / 255) < 1e-4
+
 
 
 

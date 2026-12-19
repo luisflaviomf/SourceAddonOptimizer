@@ -7,7 +7,7 @@
 if SERVER then return end
 
 local VERSION = 10         -- GMOS stream format (encoder.VERSION); this runtime reads 6, 7, 8, 9 and 10
-local REVISION = 10        -- runtime behaviour: 2 = view models, material overrides, candidate materials;
+local REVISION = 11        -- runtime behaviour: 2 = view models, material overrides, candidate materials;
                            -- 3 = strips longer than one game mesh are cut (they froze the game);
                            -- 4 = bullet marks on the stream (the server part is server.lua);
                            -- 5 = format 7 (positions and UVs predicted along the strips);
@@ -15,7 +15,8 @@ local REVISION = 10        -- runtime behaviour: 2 = view models, material overr
                            -- 7 = format 8 (big streams in LZMA parts, one part decompressed per frame);
                            -- 8 = format 9 (dual-graph + oct-fan + conformal UV + mirror/rot/pool + wheel bone-override);
                            -- 9 = format 10 (draw-call batching + lazy m>0 alt + adaptive LOD1 + shared wheel probe + fast LuaJIT);
-                           -- 10 = zero-spike 1-slot aim scheduler + water-RT skip + GMC1 warm cache + stationary bone/probe cache
+                           -- 10 = zero-spike 1-slot aim scheduler + water-RT skip + GMC1 warm cache + stationary bone/probe cache;
+                           -- 11 = exact $color/$colorfix/$phongtint material-proxy parity across shared vehicle materials
 if GMOS and ((GMOS.VERSION or 0) > VERSION
              or ((GMOS.VERSION or 0) == VERSION and (GMOS.REVISION or 1) >= REVISION)) then
     -- an equal or newer runtime is already loaded: only merge this addon's manifest
@@ -2436,6 +2437,7 @@ function V9.build_lod1(st, yield)
     local c_info, c_nbp = GMC.try_load(st, "l1", nil, yield)
     if c_info then
         V9.finalize_info(c_info, st.nbodyparts or c_nbp)
+        c_info.is_lod1 = true
         st.lod1_info = c_info
         st.lod1_ready = true
         return
@@ -2465,6 +2467,7 @@ function V9.build_lod1(st, yield)
         if yield then yield() end
         GMC.enqueue(st, "l1", info, info.groups, 0, 0)
     end
+    info.is_lod1 = true
     st.lod1_info = info
     st.lod1_ready = true
 end
@@ -3139,6 +3142,38 @@ local function state_changed(ent, st, info, cache)
     return changed
 end
 
+-- Per-material VMT proxy color cache (computed once per IMaterial, zero per-frame allocs).
+-- Source IMesh:Draw() does not re-run entity material proxies; without this, shadow/probe passes or sibling
+-- vehicles sharing a paint VMT (e.g. bmw_e46/skin or shared/skin) leave stale $color/$phongtint on the
+-- singleton IMaterial, and entity ColorModulation tints $colorfix parts or double-multiplies car paint.
+local mat_cinfo = setmetatable({}, { __mode = "k" })
+local TMP_COL = Vector and Vector(1, 1, 1) or nil
+local TMP_PHONG = Vector and Vector(1, 1, 1) or nil
+local function set_vec3(v, x, y, z)
+    if v.SetUnpacked then v:SetUnpacked(x, y, z) else v.x, v.y, v.z = x, y, z end
+end
+local function get_mat_cinfo(m)
+    local ci = mat_cinfo[m]
+    if ci ~= nil then return ci end
+    if m.GetVector then
+        local cf = m:GetVector("$colorfix")
+        if cf then
+            ci = { kind = 1, x = cf.x, y = cf.y, z = cf.z }
+        else
+            local pf = m:GetVector("$phongfix")
+            if pf then
+                ci = { kind = 2, px = pf.x, py = pf.y, pz = pf.z }
+            else
+                ci = false
+            end
+        end
+    else
+        ci = false
+    end
+    mat_cinfo[m] = ci
+    return ci
+end
+
 local function build_lists(ent, st, info)
     local skin_row = info.skins[ent:GetSkin() or 0] or info.skins[0]
     local ov = ent:GetMaterial()
@@ -3188,7 +3223,15 @@ local function build_lists(ent, st, info)
         byb.items[#byb.items + 1] = it
     end
     lists.flash = flash
-    lists.probe_mat = all[1] and all[1].mat:GetName() or nil
+    local pmat
+    for i = 1, #all do
+        local ci = get_mat_cinfo(all[i].mat)
+        if not (ci and ci.kind == 2) then
+            pmat = all[i].mat:GetName()
+            break
+        end
+    end
+    lists.probe_mat = pmat or (all[1] and all[1].mat:GetName() or nil)
     return lists
 end
 
@@ -3225,10 +3268,15 @@ local FR = {
     stagger = 0, water_rt = setmetatable({}, { __mode = "k" }),
 }
 
-local function draw_list(ent, list, bms)
+local function draw_list(ent, list, bms, cache)
     local ovr = G.ov_MaterialOverride or G.ov_ModelMaterialOverride
     local ovi = G.ov_index
     local push, pop, setmat, updref = FR.push, FR.pop, FR.setmat, FR.upd_ref
+    local set_cmod = FR.set_cmod
+    local mr, mg, mb = cache.mr, cache.mg, cache.mb
+    local er, eg, eb = cache.er, cache.eg, cache.eb
+    local tinted = cache.tinted
+    local mod_tinted = false
     local last_m
     for bi = 1, #list do
         local byb = list[bi]
@@ -3246,13 +3294,37 @@ local function draw_list(ent, list, bms)
                 local it = items[ii]
                 local m = (ovi and ovi[it.tex]) or ovr or it.mat
                 if it.refract and m == it.mat then updref(); last_m = nil end
-                if m ~= last_m then setmat(m); last_m = m end
+                if m ~= last_m then
+                    local ci = get_mat_cinfo(m)
+                    if ci then
+                        if mod_tinted and set_cmod then set_cmod(mr, mg, mb); mod_tinted = false end
+                        if m.SetVector and TMP_COL then
+                            if ci.kind == 1 then
+                                set_vec3(TMP_COL, ci.x, ci.y, ci.z)
+                                m:SetVector("$color", TMP_COL)
+                            else
+                                set_vec3(TMP_COL, er, eg, eb)
+                                m:SetVector("$color", TMP_COL)
+                                set_vec3(TMP_PHONG, er + ci.px, eg + ci.py, eb + ci.pz)
+                                m:SetVector("$phongtint", TMP_PHONG)
+                            end
+                        end
+                    else
+                        if tinted and not mod_tinted and set_cmod then
+                            set_cmod(mr * er, mg * eg, mb * eb)
+                            mod_tinted = true
+                        end
+                    end
+                    setmat(m)
+                    last_m = m
+                end
                 local ch = it.chunks
                 for k = 1, #ch do ch[k]:Draw() end
             end
             pop()
         end
     end
+    if mod_tinted and set_cmod then set_cmod(mr, mg, mb) end
 end
 
 -- Projected textures created from Lua (vehicle headlights...)
@@ -3286,6 +3358,8 @@ local function update_frame(fn)
     FR.push = cam and cam.PushModelMatrix
     FR.pop = cam and cam.PopModelMatrix
     FR.setmat = render.SetMaterial
+    FR.get_cmod = render.GetColorModulation
+    FR.set_cmod = render.SetColorModulation
     FR.get_rt = render.GetRenderTarget
     FR.upd_ref = render.UpdateRefractTexture
     FR.ov_col = render.OverrideColorWriteEnable
@@ -3511,7 +3585,7 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1, ex, ey, ez)
                     fb.cyc = ent.GetCycle and ent:GetCycle() or 0
                     fb.info = info
                     fb.valid = (ent.gmo_bone_ov_frame ~= fn)
-                    fb.reval = fn + (info.single_bone and 60 or 24) + cache.stagger
+                    fb.reval = fn + ((info.single_bone or info.is_lod1) and 60 or 24) + cache.stagger
                 else
                     fb.valid = false
                 end
@@ -3603,20 +3677,25 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1, ex, ey, ez)
         ovc(false, false)
     end
     local cr, cg, cb, ca = ent:GetColor4Part()
-    local tinted = (cr ~= 255 or cg ~= 255 or cb ~= 255 or ca ~= 255)
-    local r, g, b, a
-    if tinted then
-        r, g, b = render.GetColorModulation()
+    local er, eg, eb = cr / 255, cg / 255, cb / 255
+    local tinted = (cr ~= 255 or cg ~= 255 or cb ~= 255)
+    local alpha_tinted = (ca ~= 255)
+    local mr, mg, mb = 1, 1, 1
+    if FR.get_cmod then mr, mg, mb = FR.get_cmod() end
+    cache.mr, cache.mg, cache.mb = mr, mg, mb
+    cache.er, cache.eg, cache.eb = er, eg, eb
+    cache.tinted = tinted
+    local a
+    if alpha_tinted then
         a = render.GetBlend()
-        render.SetColorModulation(r * cr / 255, g * cg / 255, b * cb / 255)
         render.SetBlend(a * ca / 255)
     end
     if not only_tr then
         local list = cache.lists[false]
-        draw_list(ent, list, fb.m)
+        draw_list(ent, list, fb.m, cache)
         if FR.has_flash and lit_by_flashlight(ent) then
             if not cache.flash then
-                cache.flash = function() draw_list(ent, cache.lists.flash, cache.fb.m) end
+                cache.flash = function() draw_list(ent, cache.lists.flash, cache.fb.m, cache) end
             end
             render.RenderFlashlights(cache.flash)
         end
@@ -3643,10 +3722,9 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1, ex, ey, ez)
         end
     end
     if only_tr or not flags or band(flags, 8) == 0 then
-        draw_list(ent, cache.lists[true], fb.m)
+        draw_list(ent, cache.lists[true], fb.m, cache)
     end
-    if tinted then
-        render.SetColorModulation(r, g, b)
+    if alpha_tinted then
         render.SetBlend(a)
     end
 end
@@ -3691,7 +3769,7 @@ do
                 local prev = pv[name]
                 if prev == nil or abs_(val - prev) > 1e-4 then
                     pv[name] = val
-                    if c.fb and not (c.info and c.info.single_bone) then c.fb.valid = false end
+                    if c.fb and not (c.info and (c.info.single_bone or c.info.is_lod1)) then c.fb.valid = false end
                     local emap = c.st and c.st.ext_pose_map
                     if emap and emap[string.lower(tostring(name))] ~= nil then
                         c.next_check = 0
