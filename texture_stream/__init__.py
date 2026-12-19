@@ -8,7 +8,7 @@ and multi-frame animated VTFs) into:
 - a stripped minimal VTF 7.2 placeholder at the original path (<= 16 px with full mips for standard
   textures, 4 px preserving faces/frames for cubemaps & animated textures);
 - lua/autorun/!gmot_<slug>.lua: manifest + shared GMOT v2/v3 LuaJIT runtime (decoder.lua + runtime.lua,
-  CORE_VERSION = 5).
+  CORE_VERSION = 6).
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from concurrent.futures import as_completed
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
-CORE_VERSION = 5
+CORE_VERSION = 6
 DEFAULT_TARGET_DB = 34.0
 DEFAULT_FILL_LEVELS = 2
 PLACEHOLDER_SIDE = 16
@@ -369,7 +369,10 @@ def classify(ours, reached, refs, shaders, roots) -> dict:
         vmts = [v for v, _p in refs.get(ref, [])]
         if ref in reached:
             out[ref] = CLASS_MODEL
-        elif ref.startswith(EFFECT_DIRS) or any(shaders.get(v) in EFFECT_SHADERS or v in pcf for v in vmts):
+        elif ref.startswith(EFFECT_DIRS) or any(
+            v in pcf or (not ref.startswith("models/") and shaders.get(v) in EFFECT_SHADERS)
+            for v in vmts
+        ):
             out[ref] = CLASS_EFFECT
         elif ref in lua or any(v in lua for v in vmts):
             out[ref] = CLASS_LUA
@@ -493,7 +496,7 @@ def convert(
 ) -> dict:
     """Stream the textures of the addon folder `root` in place using GMOT v3."""
     from texlab.density import sibling_roots
-    from texlab.materials import MaterialResolver
+    from texlab.materials import MaterialResolver, repair_vmt_under
     from texlab.packing import stream_extension
 
     from .choose import alpha_uses, read_vmts
@@ -513,6 +516,7 @@ def convert(
     if (root / BLOB_DIR).exists() or not mat_dir.is_dir():
         summary["skipped"] = "already streamed" if (root / BLOB_DIR).exists() else "no materials"
         return summary
+    repair_vmt_under(root)
     if siblings is None:
         siblings = sibling_roots(root)
     roots = [root] + list(siblings)

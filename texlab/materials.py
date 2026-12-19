@@ -1,9 +1,12 @@
 """VMT (KeyValues) parsing and material/texture resolution across addon roots."""
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+MAX_AUTO_REPAIR_BRACE_DELTA = 4
 
 # VMT parameters that reference textures, with the role texlab assigns to them.
 TEXTURE_PARAMS = {
@@ -25,12 +28,102 @@ TEXTURE_PARAMS = {
 _TOKEN = re.compile(r'"([^"]*)"|([{}])|([^\s{}"]+)')
 
 
+def _strip_vmt_line_comment(line: str) -> str:
+    """Strip a `//` comment only outside double-quoted strings (preserves paths like `"models//a/b"`)."""
+    if "//" not in line:
+        return line
+    quoted = False
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == '"':
+            quoted = not quoted
+        elif not quoted and ch == "/" and i + 1 < n and line[i + 1] == "/":
+            return line[:i]
+        i += 1
+    return line
+
+
+def vmt_brace_balance(content: str) -> tuple[int, int]:
+    """Return `(unclosed_depth, min_depth)` counting only KeyValues `{`/`}` outside double-quoted strings
+    (terminated at `"` or `\\n`, as Source reads them) and `//` line comments. Mirrors C# `VmtBraces.Analyze`."""
+    depth = 0
+    min_depth = 0
+    quoted = False
+    n = len(content)
+    i = 0
+    while i < n:
+        ch = content[i]
+        if quoted:
+            if ch == '"' or ch == "\n":
+                quoted = False
+            i += 1
+            continue
+        if ch == '"':
+            quoted = True
+        elif ch == "/" and i + 1 < n and content[i + 1] == "/":
+            end = content.find("\n", i)
+            if end < 0:
+                break
+            i = end
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < min_depth:
+                min_depth = depth
+        i += 1
+    return depth, min_depth
+
+
+def repair_vmt_text(content: str, max_delta: int = MAX_AUTO_REPAIR_BRACE_DELTA) -> tuple[str, int]:
+    """Append missing closing `}` braces for unclosed KeyValues blocks (1..max_delta, never if min_depth < 0)."""
+    unclosed, min_depth = vmt_brace_balance(content)
+    if min_depth < 0 or unclosed <= 0 or unclosed > max_delta:
+        return content, 0
+    eol = "\r\n" if "\r\n" in content else "\n"
+    repaired = content.rstrip(" \t\r\n") + eol + ("}" + eol) * unclosed
+    return repaired, unclosed
+
+
+def repair_vmt_file(path: Path, max_delta: int = MAX_AUTO_REPAIR_BRACE_DELTA) -> int:
+    """Repair a malformed VMT file in place (preserving non-UTF-8 bytes verbatim). Returns appended brace count."""
+    raw = path.read_bytes()
+    if not raw or raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return 0
+    text = raw.decode("latin-1")
+    repaired, added = repair_vmt_text(text, max_delta=max_delta)
+    if added <= 0:
+        return 0
+    tmp = path.with_name(path.name + ".vmtrepair.tmp")
+    tmp.write_bytes(repaired.encode("latin-1"))
+    os.replace(tmp, path)
+    return added
+
+
+def repair_vmt_under(root: Path, max_delta: int = MAX_AUTO_REPAIR_BRACE_DELTA) -> int:
+    """Repair all auto-repairable malformed `.vmt` files under an addon root (or materials directory)."""
+    root = Path(root)
+    if not root.is_dir():
+        return 0
+    mat = next((p for p in root.iterdir() if p.is_dir() and p.name.lower() == "materials"), None)
+    scan_root = mat if mat is not None else root
+    repaired = 0
+    for p in sorted(scan_root.rglob("*")):
+        if not p.is_file() or p.suffix.lower() != ".vmt":
+            continue
+        try:
+            if repair_vmt_file(p, max_delta=max_delta) > 0:
+                repaired += 1
+        except OSError:
+            continue
+    return repaired
+
+
 def parse_keyvalues(text: str) -> tuple[str, dict]:
     """Parse a VMT into (shader, params). Keys are lower-cased; nested blocks become dicts."""
-    lines = []
-    for line in text.splitlines():
-        cut = line.find("//")
-        lines.append(line if cut < 0 else line[:cut])
+    lines = [_strip_vmt_line_comment(line) for line in text.splitlines()]
     tokens = []
     for m in _TOKEN.finditer("\n".join(lines)):
         if m.group(1) is not None:

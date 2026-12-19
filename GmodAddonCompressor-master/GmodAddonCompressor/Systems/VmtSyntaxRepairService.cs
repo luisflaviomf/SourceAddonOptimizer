@@ -2,7 +2,6 @@ using GmodAddonCompressor.CustomExtensions;
 using Microsoft.Extensions.Logging;
 using System;
 using System.IO;
-using System.Linq;
 
 namespace GmodAddonCompressor.Systems
 {
@@ -44,25 +43,13 @@ namespace GmodAddonCompressor.Systems
             return repairedCount;
         }
 
-        private static bool TryRepairFile(string vmtPath, out int appendedClosures)
+        internal static bool TryRepairFile(string vmtPath, out int appendedClosures)
         {
-            appendedClosures = 0;
-
-            string content = File.ReadAllText(vmtPath);
-            int missingClosures = VmtBraces.UnclosedBlocks(content);
-
-            if (missingClosures <= 0 || missingClosures > MaxAutoRepairBraceDelta)
+            byte[] raw = File.ReadAllBytes(vmtPath);
+            if (!VmtBraces.TryRepairBytes(raw, MaxAutoRepairBraceDelta, out byte[] repaired, out appendedClosures))
                 return false;
 
-            string lineEnding = content.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-            string repairedContent = content.TrimEnd();
-
-            repairedContent += lineEnding;
-            for (int i = 0; i < missingClosures; i++)
-                repairedContent += "}" + lineEnding;
-
-            File.WriteAllText(vmtPath, repairedContent);
-            appendedClosures = missingClosures;
+            File.WriteAllBytes(vmtPath, repaired);
             return true;
         }
     }

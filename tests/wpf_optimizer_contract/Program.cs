@@ -397,5 +397,24 @@ Assert(GmodAddonCompressor.Systems.VmtBraces.UnclosedBlocks("\"LightmappedGeneri
     "An unclosed VMT block was not detected.");
 Assert(GmodAddonCompressor.Systems.VmtBraces.UnclosedBlocks("\"Patch\" { \"insert\" { \"$x\" \"1\" }") == 1,
     "A nested unclosed VMT block was not counted.");
+// ford_fairlane/chrome_rusty.vmt pattern: quoted "{255 255 255}", comments, nested Proxies closed, outer missing.
+string chromeRusty = "\"VertexLitGeneric\"\r\n{\r\n\t\"$phong\" \"1\" // comment\r\n\t\"$colorfix\" \"{255 255 255}\"\r\n\t\"Proxies\"\r\n\t{\r\n\t\t\"Equals\"\r\n\t\t{\r\n\t\t\tsrcVar1 $colorfix\r\n\t\t\tresultVar $color\r\n\t\t}\r\n\t}\r\n\r\n";
+Assert(GmodAddonCompressor.Systems.VmtBraces.CanAutoRepair(chromeRusty, 4, out int rustyMissing) && rustyMissing == 1,
+    "chrome_rusty.vmt unclosed outer brace was not detected for auto-repair.");
+// Earlier unmatched '}' (minDepth < 0) must NOT auto-repair blindly even if final depth > 0.
+Assert(!GmodAddonCompressor.Systems.VmtBraces.CanAutoRepair("\"Shader\" { } } {", 4, out _),
+    "A VMT with an earlier unmatched closing brace must not be auto-repaired.");
+Assert(GmodAddonCompressor.Systems.VmtBraces.CanAutoRepair("\"VertexLitGeneric\"\n{\n\tProxies {\n\t\t\"ColorSlot2\" { name \"x\" }\n", 4, out int nestedTwo) && nestedTwo == 2,
+    "Nested missing 2 closing braces were not detected.");
+// End-to-end TryRepairBytes preserves non-UTF-8 bytes verbatim and balances the file.
+byte[] latinBytes = System.Text.Encoding.Latin1.GetBytes("\"VertexLitGeneric\"\r\n{\r\n\t// coment\u00E1rio\r\n\t\"$basetexture\" \"a\"\r\n");
+Assert(GmodAddonCompressor.Systems.VmtBraces.TryRepairBytes(latinBytes, 4, out byte[] repairedBytes, out int appended) && appended == 1,
+    "TryRepairBytes did not repair unclosed VMT.");
+Assert(repairedBytes.Contains((byte)0xE1), "TryRepairBytes corrupted non-UTF-8 Latin-1 byte.");
+string repairedText = System.Text.Encoding.Latin1.GetString(repairedBytes);
+Assert(GmodAddonCompressor.Systems.VmtBraces.Analyze(repairedText) == (0, 0),
+    "Repaired VMT did not become balanced.");
+Assert(!GmodAddonCompressor.Systems.VmtBraces.TryRepairBytes(repairedBytes, 4, out _, out _),
+    "TryRepairBytes modified an already-balanced VMT.");
 
 Console.WriteLine("WPF optimizer contract tests passed.");

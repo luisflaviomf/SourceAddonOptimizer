@@ -1126,7 +1126,7 @@ def test_runtime_lua_bytecode_has_zero_undefined_globals():
         "GMOS", "GMOS_PENDING_MANIFEST", "GMOS_PENDING_MANIFEST_PATH",
         "CreateClientConVar", "FindMetaTable", "Vector", "Matrix", "Mesh", "mesh",
         "MATERIAL_TRIANGLE_STRIP", "MATERIAL_TRIANGLES", "Material", "file", "util",
-        "render", "cam", "hook", "net", "timer", "player", "LocalPlayer", "EyePos",
+        "render", "cam", "hook", "net", "timer", "player", "LocalPlayer", "EyePos", "EyeAngles",
         "SysTime", "RealTime", "FrameNumber", "ErrorNoHalt", "IsValid",
         "ClientsideModel", "RENDERGROUP_OPAQUE", "ProjectedTexture",
     }
@@ -1178,5 +1178,603 @@ def test_v10_external_manifest_under_64kb_lzma_and_multi_addon_merge(tmp_path):
     assert m_lua[b"models/mega/car_0000.mdl"] == b"data_static/gmo/0000000000000000.dat"
     assert m_lua[b"models/mega/car_2999.mdl"] == b"data_static/gmo/0000000000000bb7.dat"
     assert m_lua[b"models/other/truck.mdl"] == b"data_static/gmo/aaaaaaaaaaaaaaaa.txt"
+
+
+def _mk_rev10_harness(streams_by_path, vdata=None, vdata_time=None, cache_mb=128.0, upgrade_ms=2.0, budget_ms=4.0):
+    """Full LuaJIT 2.1 harness with Think hooks, render targets, EyePos/EyeAngles, pose params,
+    bone matrix tracking, and mock DATA filesystem for testing REVISION 10 features."""
+    import lzma
+    from lupa import luajit21
+
+    if vdata is None:
+        vdata = {}
+    if vdata_time is None:
+        vdata_time = {}
+    decomp_calls = [0]
+    renames = [0]
+
+    def _dec(b):
+        decomp_calls[0] += 1
+        ba = bytearray(b)
+        ba[5:13] = b"\xff" * 8
+        return lzma.decompress(bytes(ba), format=lzma.FORMAT_ALONE)
+
+    rt = luajit21.LuaRuntime(encoding=None, unpack_returned_tuples=True)
+    g = rt.globals()
+    clk = [100.0]
+
+    def _py_read(path, where):
+        p = bytes(path).decode("utf-8").lower()
+        w = bytes(where).decode("utf-8") if where else "GAME"
+        return vdata.get(p) if w == "DATA" else streams_by_path.get(p)
+
+    def _py_exists(path, where):
+        p = bytes(path).decode("utf-8").lower()
+        w = bytes(where).decode("utf-8") if where else "GAME"
+        return (p in vdata) if w == "DATA" else (p in streams_by_path)
+
+    def _py_write(path, data):
+        p = bytes(path).decode("utf-8").lower()
+        vdata[p] = bytes(data)
+        vdata_time[p] = int(clk[0])
+
+    def _py_delete(path):
+        p = bytes(path).decode("utf-8").lower()
+        vdata.pop(p, None)
+        vdata_time.pop(p, None)
+
+    def _py_rename(src, dst):
+        s = bytes(src).decode("utf-8").lower()
+        d = bytes(dst).decode("utf-8").lower()
+        if s not in vdata:
+            return False
+        vdata[d] = vdata.pop(s)
+        vdata_time[d] = vdata_time.pop(s, int(clk[0]))
+        renames[0] += 1
+        return True
+
+    def _py_size(path, where):
+        p = bytes(path).decode("utf-8").lower()
+        w = bytes(where).decode("utf-8") if where else "GAME"
+        d = vdata.get(p) if w == "DATA" else streams_by_path.get(p)
+        return len(d) if d is not None else -1
+
+    def _py_time(path, where):
+        p = bytes(path).decode("utf-8").lower()
+        return vdata_time.get(p, 0)
+
+    def _py_find(pat, where):
+        out = [k[5:].encode("utf-8") for k in sorted(vdata.keys()) if k.startswith("gmos/") and k.endswith(".dat")]
+        return rt.table_from(out)
+
+    g[b"PY_READ"] = _py_read
+    g[b"PY_EXISTS"] = _py_exists
+    g[b"PY_WRITE"] = _py_write
+    g[b"PY_DELETE"] = _py_delete
+    g[b"PY_RENAME"] = _py_rename
+    g[b"PY_SIZE"] = _py_size
+    g[b"PY_TIME"] = _py_time
+    g[b"PY_FIND"] = _py_find
+    g[b"PY_DECOMPRESS"] = _dec
+    g[b"PY_CLK"] = lambda dt=0.0: (clk.__setitem__(0, clk[0] + float(dt)), clk[0])[1]
+    g[b"OPT_CACHE_MB"] = float(cache_mb)
+    g[b"OPT_UPGRADE_MS"] = float(upgrade_ms)
+    g[b"OPT_BUDGET_MS"] = float(budget_ms)
+
+    rt.execute(rb"""
+        SERVER = false
+        FRAME = 1
+        function FrameNumber() return FRAME end
+        local _sys = 0
+        function SysTime() _sys = _sys + 0.0004; return _sys end
+        function RealTime() return PY_CLK(0) end
+        function ErrorNoHalt(s) LAST_ERROR = tostring(s) end
+        function IsValid(x) return x ~= nil and x ~= false end
+        RENDERGROUP_OPAQUE = 7
+
+        CV_VALS = {
+            gmo_stream = 1, gmo_stream_far = 2400, gmo_stream_lod1 = 550,
+            gmo_stream_budget_ms = OPT_BUDGET_MS, gmo_stream_upgrade_ms = OPT_UPGRADE_MS,
+            gmo_stream_cache_mb = OPT_CACHE_MB, gmo_stream_decals = 1,
+            gmo_stream_probe = 1, gmo_stream_probe_share = 1,
+        }
+        function CreateClientConVar(name, default)
+            local n = name
+            if CV_VALS[n] == nil then CV_VALS[n] = tonumber(default) or 0 end
+            return {
+                GetBool = function() return (CV_VALS[n] or 0) ~= 0 end,
+                GetFloat = function() return CV_VALS[n] or 0 end,
+            }
+        end
+
+        function MK_VEC(x, y, z)
+            return {
+                x = x or 0, y = y or 0, z = z or 0,
+                Unpack = function(s) return s.x, s.y, s.z end,
+                DistToSqr = function(s, o) local dx, dy, dz = s.x - o.x, s.y - o.y, s.z - o.z; return dx*dx + dy*dy + dz*dz end,
+            }
+        end
+        function Vector(x, y, z) return MK_VEC(x, y, z) end
+        local MAT_MT = {}
+        MAT_MT.__mul = function(a, b) return a end
+        function Matrix(t)
+            t = t or { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, { 0, 0, 0, 1 } }
+            return setmetatable({
+                t[1], t[2], t[3], t[4],
+                Scale = function() end,
+                Unpack = function(s)
+                    return s[1][1], s[1][2], s[1][3], s[1][4],
+                           s[2][1], s[2][2], s[2][3], s[2][4],
+                           s[3][1], s[3][2], s[3][3], s[3][4],
+                           0, 0, 0, 1
+                end,
+            }, MAT_MT)
+        end
+
+        EYE_POS = MK_VEC(0, 0, 0)
+        EYE_FWD = MK_VEC(1, 0, 0)
+        function EyePos() return EYE_POS end
+        function EyeAngles() return { Forward = function() return EYE_FWD end } end
+
+        CUR_RT = nil
+        IMESH_DRAWS, ORIG_DRAWS, PROBE_DRAWS, SETUP_CALLS, BONE_CALLS = 0, 0, 0, 0, 0
+        CAPTURED_MESHES = {}
+        local cur_m
+        MATERIAL_TRIANGLE_STRIP, MATERIAL_TRIANGLES = 1, 2
+        function Mesh()
+            return {
+                Draw = function() IMESH_DRAWS = IMESH_DRAWS + 1 end,
+                Destroy = function() end,
+            }
+        end
+        mesh = {
+            Begin = function(obj, prim, n) cur_m = { n = 0 }; CAPTURED_MESHES[#CAPTURED_MESHES + 1] = cur_m end,
+            Position = function(x, y, z)
+                if cur_m then local i = cur_m.n + 1; cur_m[i] = { x, y, z }; cur_m.n = i end
+            end,
+            Normal = function() end, TexCoord = function() end, UserData = function() end, AdvanceVertex = function() end,
+            End = function() cur_m = nil end,
+        }
+        function ClientsideModel()
+            return {
+                SetNoDraw = function() end, SetMaterial = function() end, EnableMatrix = function() end,
+                SetPos = function() end, SetAngles = function() end,
+                DrawModel = function() PROBE_DRAWS = PROBE_DRAWS + 1 end, Remove = function() end,
+            }
+        end
+        function Material(n)
+            return {
+                IsError = function() return false end,
+                GetShader = function() return "VertexLitGeneric" end,
+                GetInt = function() return 0 end,
+                GetName = function() return n end,
+            }
+        end
+
+        local META = {}
+        META.__index = META
+        function FindMetaTable() return META end
+        function META:DrawModel() ORIG_DRAWS = ORIG_DRAWS + 1 end
+        function META:GetModel() return self._mdl end
+        function META:GetSkin() return self._skin or 0 end
+        function META:GetMaterial() return self._mat or "" end
+        function META:GetBodygroup(b) return (self._bg and self._bg[b]) or 0 end
+        function META:GetSubMaterial(i) return (self._sub and self._sub[i]) or "" end
+        function META:GetColor4Part() return 255, 255, 255, 255 end
+        function META:SetupBones() SETUP_CALLS = SETUP_CALLS + 1 end
+        function META:GetBoneMatrix(b) BONE_CALLS = BONE_CALLS + 1; return Matrix() end
+        function META:WorldSpaceCenter() return self._pos end
+        function META:BoundingRadius() return 100 end
+        function META:GetPos() return self._pos end
+        function META:GetAngles() return self._ang end
+        function META:LocalToWorld(v) return MK_VEC(self._pos.x + (v.x or 0), self._pos.y + (v.y or 0), self._pos.z + (v.z or 0)) end
+        function META:CallOnRemove() end
+        function META:GetSequence() return self._seq or 0 end
+        function META:GetCycle() return self._cyc or 0 end
+        function META:GetPlaybackRate() return self._rate or 0 end
+        function META:GetNumPoseParameters() return self._poses and #self._poses or 0 end
+        function META:GetPoseParameterName(i) local p = self._poses and self._poses[i + 1]; return p and p.name or "" end
+        function META:GetPoseParameterRange(i) local p = self._poses and self._poses[i + 1]; return p and p.lo or 0, p and p.hi or 1 end
+        function META:GetPoseParameter(i)
+            if type(i) == "number" then local p = self._poses and self._poses[i + 1]; return p and p.val or 0 end
+            return 0
+        end
+        function META:SetPoseParameter(name, val)
+            for _, p in ipairs(self._poses or {}) do
+                if p.name == name then p.val = val end
+            end
+        end
+        function META:ManipulateBoneAngles() end
+        function META:ManipulateBonePosition() end
+        function META:ManipulateBoneScale() end
+        function META:SetBonePosition() end
+        function META:SetSubMaterial() end
+        function META:SetMaterial() end
+        function META:SetSkin() end
+        function META:SetBodygroup() end
+        function META:SetBodyGroups() end
+
+        function NewEntity(mdl, x, y, z)
+            return setmetatable({ _mdl = mdl, _pos = MK_VEC(x or 0, y or 0, z or 0), _ang = MK_VEC(0, 0, 0) }, META)
+        end
+
+        file = {
+            Read = function(p, w) return PY_READ(p, w or "GAME") end,
+            Exists = function(p, w) return PY_EXISTS(p, w or "GAME") end,
+            Write = function(p, d) PY_WRITE(p, d) end,
+            Delete = function(p) PY_DELETE(p) end,
+            Rename = function(s, d) return PY_RENAME(s, d) end,
+            Size = function(p, w) return PY_SIZE(p, w or "GAME") end,
+            Time = function(p, w) return PY_TIME(p, w or "GAME") end,
+            Find = function(pat, w) return PY_FIND(pat, w or "DATA") end,
+            CreateDir = function() end,
+            Open = function(p, mode, w)
+                local d = PY_READ(p, w or "GAME")
+                if not d then return nil end
+                return { Read = function(_, n) return string.sub(d, 1, n) end, Size = function() return #d end, Close = function() end }
+            end,
+        }
+        util = { Decompress = function(s) return PY_DECOMPRESS(s) end, PrecacheModel = function() end }
+        cam = { PushModelMatrix = function() end, PopModelMatrix = function() end }
+        render = {
+            MaterialOverride = function() end, ModelMaterialOverride = function() end, MaterialOverrideByIndex = function() end,
+            OverrideColorWriteEnable = function() end, OverrideAlphaWriteEnable = function() end, OverrideDepthEnable = function() end,
+            GetColorModulation = function() return 1, 1, 1 end, GetBlend = function() return 1 end,
+            SetColorModulation = function() end, SetBlend = function() end, SetMaterial = function() end,
+            GetRenderTarget = function() return CUR_RT end, UpdateRefractTexture = function() end,
+        }
+        player = { GetAll = function() return {} end }
+        HOOKS = {}
+        hook = { Add = function(ev, name, fn) HOOKS[ev] = HOOKS[ev] or {}; HOOKS[ev][name] = fn end }
+        net = { Receive = function() end }
+        timer = { Create = function() end, Simple = function() end }
+        function LocalPlayer() return nil end
+    """)
+    rt.execute((ROOT / "model_stream" / "runtime.lua").read_bytes())
+    return rt, g, vdata, vdata_time, decomp_calls, renames, clk
+
+
+@need_lvs
+def test_rev10_single_bone_lod1_and_exterior_pose_fallback():
+    """1-bone rigid LOD1 collapses E46 LOD1 groups >50% (68 -> <=40) while preserving every material slot;
+    interior pose changes (vehicle_steer) stay on LOD1, while exterior pose (left_door) or bone manipulation
+    cleanly falls back to multi-bone LOD0."""
+    data = encoder.encode(E46, _resolver(), version=10)
+    rt, g, *_ = _mk_rev10_harness({"data_static/gmo/e46.dat": data}, cache_mb=0.0)
+    rt.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/e46.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/e46.dat" })
+        local ent = NewEntity(mdl, 900, 0, 0)
+        ent._poses = {
+            { name = "vehicle_steer", lo = -1, hi = 1, val = 0.5 },
+            { name = "left_door", lo = 0, hi = 1, val = 0.0 },
+        }
+        for _ = 1, 5000 do
+            FRAME = FRAME + 1
+            ent:DrawModel(0)
+            HOOKS.Think.gmo_stream_sched()
+            local st = GMOS.states[mdl]
+            if st and st.lod1_ready then break end
+        end
+        local st = GMOS.states[mdl]
+        L1_SB = st.lod1_info.single_bone
+        L1_N = #st.lod1_info.groups
+        -- Draw with LOD1 active, then wiggle interior vehicle_steer -> must stay on LOD1!
+        FRAME = FRAME + 1; ent:DrawModel(0)
+        ent:SetPoseParameter("vehicle_steer", 0.9)
+        for _ = 1, 50 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+        end
+        STAYED_LOD1 = (not st.ready) and (ent.gmo_cache.ext_anim == false)
+        -- Now open exterior left_door -> immediately detects exterior animation and upgrades to multi-bone LOD0!
+        ent:SetPoseParameter("left_door", 0.6)
+        for _ = 1, 10000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if st.ready then break end
+        end
+        UPGRADED_DOOR = st.ready and (ent.gmo_cache.ext_anim == true)
+    """)
+    assert g[b"LAST_ERROR"] is None
+    assert g[b"L1_SB"] is True
+    assert g[b"L1_N"] <= 40
+    assert g[b"STAYED_LOD1"] is True
+    assert g[b"UPGRADED_DOOR"] is True
+
+
+@need_lvs
+def test_rev10_water_rt_skip_preserves_arc9_scopes():
+    """Water reflection/refraction RTs fall back immediately to ORIG (0 IMesh/probe draws) to cut
+    gm_construct draw calls in half, while ARC9 _rt_* scope render targets still draw full IMeshes."""
+    data = encoder.encode(E46_WHEEL, _resolver(), version=10)
+    rt, g, *_ = _mk_rev10_harness(
+        {"data_static/gmo/w.dat": data, "models/gmo_stream/probe_v1.mdl": b"probe"},
+        cache_mb=0.0,
+    )
+    rt.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/wheel.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/w.dat" })
+        local ent = NewEntity(mdl, 100, 0, 0)
+        for _ = 1, 5000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.Ready(mdl) then break end
+        end
+        assert(GMOS.Ready(mdl))
+        local rt_refl = { GetName = function() return "_rt_WaterReflection" end }
+        local rt_refr = { GetName = function() return "_rt_waterrefraction" end }
+        local rt_arc9 = { GetName = function() return "_rt_arc9_scope" end }
+
+        FRAME = FRAME + 1; IMESH_DRAWS, ORIG_DRAWS, PROBE_DRAWS = 0, 0, 0
+        CUR_RT = rt_refl; ent:DrawModel(0)
+        CUR_RT = rt_refr; ent:DrawModel(0)
+        W_IMESH, W_ORIG, W_PROBE = IMESH_DRAWS, ORIG_DRAWS, PROBE_DRAWS
+
+        FRAME = FRAME + 1; IMESH_DRAWS, ORIG_DRAWS, PROBE_DRAWS = 0, 0, 0
+        CUR_RT = rt_arc9; ent:DrawModel(0)
+        SCOPE_IMESH, SCOPE_ORIG, SCOPE_PROBE = IMESH_DRAWS, ORIG_DRAWS, PROBE_DRAWS
+    """)
+    assert g[b"LAST_ERROR"] is None
+    assert g[b"W_IMESH"] == 0 and g[b"W_PROBE"] == 0 and g[b"W_ORIG"] == 2
+    assert g[b"SCOPE_IMESH"] > 0 and g[b"SCOPE_ORIG"] == 0 and g[b"SCOPE_PROBE"] == 1
+
+
+@need_lvs
+def test_rev10_single_slot_aim_scheduler_and_zero_reentry():
+    """Single-slot aim-prioritized scheduler steps at most 1 model per frame (no re-entry across
+    opaque + translucent + shadow passes), upgrades dead-center models before off-axis/far models,
+    and defers behind-camera models until the camera looks toward them."""
+    data = encoder.encode(E46, _resolver(), version=10)
+    streams = {f"data_static/gmo/c{i}.dat": data for i in range(4)}
+    rt, g, *_ = _mk_rev10_harness(streams, cache_mb=0.0, upgrade_ms=2.0, budget_ms=4.0)
+    rt.execute(b"""
+        local man = {}
+        for i = 0, 3 do man["models/test/c" .. i .. ".mdl"] = "data_static/gmo/c" .. i .. ".dat" end
+        GMOS.AddManifest(man)
+        -- 4 cars placed at close-up: c0 behind camera, c1 off-axis, c2 dead-center 350u, c3 dead-center 500u
+        local c0 = NewEntity("models/test/c0.mdl", -350, 0, 0)
+        local c1 = NewEntity("models/test/c1.mdl", 200, 350, 0)
+        local c2 = NewEntity("models/test/c2.mdl", 350, 0, 0)
+        local c3 = NewEntity("models/test/c3.mdl", 500, 0, 0)
+        local cars = { c0, c1, c2, c3 }
+        -- Boot all 4 LOD1s first (at far distance, then bring close)
+        for _, c in ipairs(cars) do c._orig_x = c._pos.x; c._pos.x = 900 end
+        for _ = 1, 20000 do
+            FRAME = FRAME + 1
+            for _, c in ipairs(cars) do c:DrawModel(0) end
+            HOOKS.Think.gmo_stream_sched()
+            local ok = true
+            for i = 0, 3 do local s = GMOS.states["models/test/c" .. i .. ".mdl"]; if not (s and s.lod1_ready) then ok = false end end
+            if ok then break end
+        end
+        for _, c in ipairs(cars) do c._pos.x = c._orig_x end
+
+        -- Track LOD0 completion order while invoking opaque + translucent + shadow passes every frame
+        FINISH_ORDER = {}
+        local finished = {}
+        local orig_resume = coroutine.resume
+        MAX_STEPS_PER_FRAME = 0
+        local cur_f, steps_f = -1, 0
+        coroutine.resume = function(...)
+            if FRAME ~= cur_f then cur_f = FRAME; steps_f = 0 end
+            steps_f = steps_f + 1
+            if steps_f > MAX_STEPS_PER_FRAME then MAX_STEPS_PER_FRAME = steps_f end
+            return orig_resume(...)
+        end
+        for _ = 1, 20000 do
+            FRAME = FRAME + 1
+            for _, c in ipairs(cars) do
+                c:DrawModel(0)
+                c:DrawModel(0x80000000) -- STUDIO_TRANSPARENCY
+                c:DrawModel(0x40000000) -- STUDIO_SHADOWDEPTHTEXTURE
+            end
+            HOOKS.Think.gmo_stream_sched()
+            for i = 0, 3 do
+                local s = GMOS.states["models/test/c" .. i .. ".mdl"]
+                if s.ready and not finished[i] then
+                    finished[i] = true
+                    FINISH_ORDER[#FINISH_ORDER + 1] = i
+                end
+            end
+            if #FINISH_ORDER == 3 then break end
+        end
+        C0_STILL_DEFERRED = not GMOS.states["models/test/c0.mdl"].ready
+        -- Turn camera around (-1, 0, 0): c0 now upgrades immediately!
+        EYE_FWD = MK_VEC(-1, 0, 0)
+        for _ = 1, 10000 do
+            FRAME = FRAME + 1; c0:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states["models/test/c0.mdl"].ready then break end
+        end
+        C0_NOW_READY = GMOS.states["models/test/c0.mdl"].ready
+        coroutine.resume = orig_resume
+    """)
+    assert g[b"LAST_ERROR"] is None
+    assert g[b"MAX_STEPS_PER_FRAME"] == 1
+    order = list(g[b"FINISH_ORDER"].values())
+    assert order[0] == 2  # dead-center 350u upgrades FIRST
+    assert set(order) == {1, 2, 3}
+    assert g[b"C0_STILL_DEFERRED"] is True
+    assert g[b"C0_NOW_READY"] is True
+
+
+@need_lvs
+def test_rev10_gmc1_warm_disk_cache_parity_and_safety():
+    """GMC1 warm disk cache writes atomically via .tmp.dat rename in Session 1, loads LOD1 + LOD0 in
+    Session 2 with 0 util.Decompress calls and exact triangle/decal-gi parity, rejects corrupted or
+    source-changed files cleanly, honors gmo_stream_cache_mb 0, and LRU-evicts oldest entries."""
+    from collections import Counter
+    data = encoder.encode(E46, _resolver(), version=10)
+    d10 = encoder.decode(data)
+    q = d10["posq"]
+    vdata, vtime = {}, {}
+
+    def _tris_from_captured(cap):
+        out = Counter()
+        for m in cap.values():
+            n = int(m[b"n"])
+            if n < 3:
+                continue
+            pts = [tuple(int(round(m[i][k] / q)) for k in (1, 2, 3)) for i in range(1, n + 1)]
+            for k in range(n - 2):
+                a, b, c = pts[k], pts[k + 1], pts[k + 2]
+                if a != b and b != c and a != c:
+                    out[_canon((a, b, c) if k % 2 == 0 else (b, a, c))] += 1
+        return out
+
+    # Session 1 (Cold): decode LOD1 + LOD0 and flush background cache writes
+    rt1, g1, _, _, dec1, ren1, clk1 = _mk_rev10_harness({"data_static/gmo/e46.dat": data}, vdata, vtime, cache_mb=128.0)
+    rt1.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/e46.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/e46.dat" })
+        local ent = NewEntity(mdl, 900, 0, 0)
+        for _ = 1, 10000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl] and GMOS.states[mdl].lod1_ready then break end
+        end
+        ent._pos.x = 200
+        for _ = 1, 20000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl].ready then break end
+        end
+        for _ = 1, 5 do
+            PY_CLK(1.0); FRAME = FRAME + 1; HOOKS.Think.gmo_stream_sched()
+        end
+        COLD_GIS = 0
+        for _ in pairs(GMOS.states[mdl].info.groups_by_gi) do COLD_GIS = COLD_GIS + 1 end
+        COLD_HITS, COLD_MISSES, COLD_WRITES = GMOS.stats.cache_hits, GMOS.stats.cache_misses, GMOS.stats.cache_writes
+    """)
+    assert g1[b"LAST_ERROR"] is None
+    assert g1[b"COLD_WRITES"] == 2 and ren1[0] == 2 and dec1[0] >= 2
+    assert len(vdata) == 2 and all(k.endswith(".dat") and not k.endswith(".tmp.dat") for k in vdata)
+    cold_tris = _tris_from_captured(g1[b"CAPTURED_MESHES"])
+
+    # Session 2 (Warm): exact parity with 0 util.Decompress calls!
+    rt2, g2, _, _, dec2, _, _ = _mk_rev10_harness({"data_static/gmo/e46.dat": data}, vdata, vtime, cache_mb=128.0)
+    rt2.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/e46.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/e46.dat" })
+        local ent = NewEntity(mdl, 900, 0, 0)
+        for _ = 1, 5000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl] and GMOS.states[mdl].lod1_ready then break end
+        end
+        ent._pos.x = 200
+        for _ = 1, 5000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl].ready then break end
+        end
+        WARM_GIS = 0
+        for _ in pairs(GMOS.states[mdl].info.groups_by_gi) do WARM_GIS = WARM_GIS + 1 end
+        WARM_HITS, WARM_MISSES = GMOS.stats.cache_hits, GMOS.stats.cache_misses
+    """)
+    assert g2[b"LAST_ERROR"] is None
+    assert dec2[0] == 0 and g2[b"WARM_HITS"] == 2 and g2[b"WARM_MISSES"] == 0
+    assert g2[b"WARM_GIS"] == g1[b"COLD_GIS"]
+    assert _tris_from_captured(g2[b"CAPTURED_MESHES"]) == cold_tris
+
+    # Corrupt one cache file -> deleted and falls back cleanly to Cold decode
+    l1_key = next(k for k in vdata if k.endswith("_l1.dat"))
+    vdata[l1_key] = vdata[l1_key][:30]
+    rt3, g3, _, _, dec3, _, _ = _mk_rev10_harness({"data_static/gmo/e46.dat": data}, vdata, vtime, cache_mb=128.0)
+    rt3.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/e46.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/e46.dat" })
+        local ent = NewEntity(mdl, 900, 0, 0)
+        for _ = 1, 10000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl] and GMOS.states[mdl].lod1_ready then break end
+        end
+        CORR_OK = GMOS.states[mdl].lod1_ready
+    """)
+    assert g3[b"LAST_ERROR"] is None and g3[b"CORR_OK"] is True and dec3[0] >= 1
+
+    # Disabled cache (gmo_stream_cache_mb = 0) performs 0 writes and 0 cache hits
+    vdata_off = {}
+    rt4, g4, _, _, dec4, _, _ = _mk_rev10_harness({"data_static/gmo/e46.dat": data}, vdata_off, {}, cache_mb=0.0)
+    rt4.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/e46.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/e46.dat" })
+        local ent = NewEntity(mdl, 900, 0, 0)
+        for _ = 1, 10000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl] and GMOS.states[mdl].lod1_ready then break end
+        end
+        PY_CLK(5.0); FRAME = FRAME + 1; HOOKS.Think.gmo_stream_sched()
+    """)
+    assert g4[b"LAST_ERROR"] is None and len(vdata_off) == 0 and dec4[0] >= 1
+
+    # LRU eviction under tiny cache cap deletes oldest stale files while preserving newly written file
+    vdata_lru = {"gmos/0000000000000001_l0.dat": b"x" * 200_000, "gmos/0000000000000002_l0.dat": b"y" * 200_000}
+    vtime_lru = {"gmos/0000000000000001_l0.dat": 10, "gmos/0000000000000002_l0.dat": 20}
+    rt5, g5, _, _, _, _, _ = _mk_rev10_harness({"data_static/gmo/e46.dat": data}, vdata_lru, vtime_lru, cache_mb=0.35)
+    rt5.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/e46.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/e46.dat" })
+        local ent = NewEntity(mdl, 900, 0, 0)
+        for _ = 1, 10000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.states[mdl] and GMOS.states[mdl].lod1_ready then break end
+        end
+        PY_CLK(5.0); FRAME = FRAME + 1; HOOKS.Think.gmo_stream_sched()
+    """)
+    assert g5[b"LAST_ERROR"] is None
+    assert "gmos/0000000000000001_l0.dat" not in vdata_lru
+    assert any(k.endswith("_l1.dat") for k in vdata_lru)
+
+
+@need_lvs
+def test_rev10_stationary_bone_cache_and_invalidation():
+    """Stationary entities skip SetupBones() and GetBoneMatrix() across frames, ignore no-op
+    SetPoseParameter calls, and invalidate immediately on move, rotate, changed pose, or bone override."""
+    data = encoder.encode(E46_WHEEL, _resolver(), version=10)
+    rt, g, *_ = _mk_rev10_harness({"data_static/gmo/w.dat": data}, cache_mb=0.0)
+    rt.execute(b"""
+        local mdl = "models/diggercars/bmw_e46/wheel.mdl"
+        GMOS.AddManifest({ [mdl] = "data_static/gmo/w.dat" })
+        local ent = NewEntity(mdl, 100, 0, 0)
+        for _ = 1, 5000 do
+            FRAME = FRAME + 1; ent:DrawModel(0); HOOKS.Think.gmo_stream_sched()
+            if GMOS.Ready(mdl) then break end
+        end
+        -- First draw populates stationary cache
+        FRAME = FRAME + 1; SETUP_CALLS, BONE_CALLS = 0, 0
+        ent:DrawModel(0)
+        S1, B1 = SETUP_CALLS, BONE_CALLS
+        -- Next 10 stationary frames + identical SetPoseParameter: 0 SetupBones, 0 GetBoneMatrix!
+        SETUP_CALLS, BONE_CALLS = 0, 0
+        ent:SetPoseParameter("steer", 0.0)
+        for _ = 1, 10 do
+            ent:SetPoseParameter("steer", 0.0)
+            FRAME = FRAME + 1; ent:DrawModel(0)
+        end
+        S_STAT, B_STAT = SETUP_CALLS, BONE_CALLS
+        -- Move entity -> invalidates immediately!
+        SETUP_CALLS, BONE_CALLS = 0, 0
+        ent._pos.x = 105
+        FRAME = FRAME + 1; ent:DrawModel(0)
+        S_MOVE, B_MOVE = SETUP_CALLS, BONE_CALLS
+        -- Rotate entity -> invalidates immediately!
+        SETUP_CALLS, BONE_CALLS = 0, 0
+        ent._ang.y = 15
+        FRAME = FRAME + 1; ent:DrawModel(0)
+        S_ROT, B_ROT = SETUP_CALLS, BONE_CALLS
+        -- ManipulateBoneAngles -> invalidates immediately!
+        SETUP_CALLS, BONE_CALLS = 0, 0
+        ent:ManipulateBoneAngles(0, MK_VEC(0, 10, 0))
+        FRAME = FRAME + 1; ent:DrawModel(0)
+        S_MANIP, B_MANIP = SETUP_CALLS, BONE_CALLS
+        -- SetBonePosition -> invalidates and skips SetupBones on that exact frame!
+        SETUP_CALLS, BONE_CALLS = 0, 0
+        FRAME = FRAME + 1
+        ent:SetBonePosition(0, MK_VEC(0, 0, 0), MK_VEC(0, 0, 0))
+        ent:DrawModel(0)
+        S_BOV, B_BOV = SETUP_CALLS, BONE_CALLS
+    """)
+    assert g[b"LAST_ERROR"] is None
+    assert g[b"S1"] == 1 and g[b"B1"] >= 1
+    assert g[b"S_STAT"] == 0 and g[b"B_STAT"] == 0
+    assert g[b"S_MOVE"] == 1 and g[b"B_MOVE"] >= 1
+    assert g[b"S_ROT"] == 1 and g[b"B_ROT"] >= 1
+    assert g[b"S_MANIP"] == 1 and g[b"B_MANIP"] >= 1
+    assert g[b"S_BOV"] == 0 and g[b"B_BOV"] >= 1
+
 
 

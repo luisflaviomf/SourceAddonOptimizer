@@ -1350,5 +1350,88 @@ def test_external_lzma_manifest_addcslua_64k_guard(tmp_path):
     assert len(neg_c) == 0
 
 
+def test_warm_session_zero_gc_fast_paths_for_csp_emitsound_and_entity_spawn(tmp_path):
+    """On a warm Session 2 (all GMOA sounds mounted, 0 async stubs), OnEntityCreated must not schedule
+    timers or walk entity tables, and hot CSP/EmitSound/Think loops must incur near-zero GC."""
+    addon = _build_mini_addon(tmp_path)
+    rep = audio_stream.optimize_addon(addon, profile="ultra_clean", jobs=2)
+    lua_src = audio_stream.runtime_path(addon, rep["slug"]).read_text(encoding="utf-8")
+    data_dir = tmp_path / "warm_gc_data"
+
+    # Session 1: decode & mount everything, then consolidate
+    lua1, _, neg1, _, _ = _setup_mock_gmod_lua(addon, data_dir, is_server=False)
+    lua1.execute(lua_src)
+    lua1.execute('CreateSound(_MAKE_ENT({}), "lvs/engine_idle.wav")')
+    lua1.execute('CreateSound(_MAKE_ENT({}), "lvs/plane_giant.wav")')
+    for _ in range(200):
+        lua1.execute("_ADVANCE_TIME(0.016); hook.Call('Think')")
+        if lua1.globals().GMOA.IsMounted("lvs/plane_giant.wav"):
+            break
+    assert lua1.globals().GMOA.IsMounted("lvs/plane_giant.wav") is True
+    lua1.execute("hook.Call('ShutDown')")
+    assert len(neg1) == 0
+
+    # Session 2: warm cache (0 decodes, 0 stubs, unmounted_n == 0)
+    lua2, _, neg2, _, _ = _setup_mock_gmod_lua(addon, data_dir, is_server=False)
+    lua2.execute(
+        """
+        _TIMER_CALLS = 0
+        timer.Simple = function(d, fn) _TIMER_CALLS = _TIMER_CALLS + 1; fn() end
+        """
+    )
+    lua2.execute(lua_src)
+    assert lua2.globals().GMOA.Stats.decoded == 0
+    assert lua2.globals().GMOA.CORE == audio_stream.CORE_VERSION
+
+    # OnEntityCreated on 50 newly spawned entities must skip timer.Simple & table walk completely!
+    lua2.execute(
+        """
+        _TIMER_CALLS = 0
+        _ENT_WALK = 0
+        for i = 1, 50 do
+            local e = _MAKE_ENT({
+                EngineSounds = { { sound = "lvs/plane_giant.wav" } },
+                GetTable = function(self) _ENT_WALK = _ENT_WALK + 1; return self end,
+            })
+            hook.Call("OnEntityCreated", e)
+        end
+        """
+    )
+    assert lua2.globals()._TIMER_CALLS == 0
+    assert lua2.globals()._ENT_WALK == 0
+
+    # Warm Think + 1,000 hot CSoundPatch ChangePitch/ChangeVolume/IsPlaying calls -> ~0 KiB GC!
+    gc_delta = float(
+        lua2.eval(
+            """
+            (function()
+                local e = _MAKE_ENT({})
+                local patch = CreateSound(e, "lvs/plane_giant.wav")
+                local think = _HOOKS["Think"]["gmoa_stream"]
+                local function run_batch(n)
+                    for i = 1, n do
+                        think()
+                        patch:ChangePitch(100 + (i % 50), 0.05)
+                        patch:ChangeVolume(0.7, 0.05)
+                        patch:IsPlaying()
+                    end
+                end
+                run_batch(200)
+                collectgarbage("collect")
+                collectgarbage("stop")
+                local m0 = collectgarbage("count")
+                run_batch(5000)
+                local d = collectgarbage("count") - m0
+                collectgarbage("restart")
+                return d
+            end)()
+            """
+        )
+    )
+    assert gc_delta < 2.0, f"Warm GMOA Think + 1000 CSP calls allocated {gc_delta:.2f} KiB"
+    assert len(neg2) == 0
+
+
+
 
 

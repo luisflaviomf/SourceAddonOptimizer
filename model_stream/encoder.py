@@ -43,8 +43,9 @@ LOD1_MIN_TARGET = 1800
 LOD1_POS_Q = 1.0 / 4.0       # 0.25u (~0.14 px at 750u distance)
 LOD1_UV_Q = 1.0 / 256.0
 LOD1_DEADZONE = 3
-PART_BYTES = 1 << 20         # max decompressed bytes of one main LZMA part (1 MiB)
-DEF_PART_BYTES = 1 << 19  # max decompressed bytes of one def LZMA part (512 KiB)
+PART_BYTES = 1 << 20         # max decompressed bytes of one v8/v9 main LZMA part (1 MiB)
+DEF_PART_BYTES = 1 << 19     # max decompressed bytes of one v9 def LZMA part (512 KiB)
+V10_PART_BYTES = 256 << 10   # max decompressed bytes of one v10 LZMA part (256 KiB -> <=6 ms unyielding decompress!)
 CHUNK_TRIS = 20000
 MAX_STRIP = 65534       # indices of one strip chunk: a game mesh takes 65535 vertices (runtime.lua MAX_STRIP)
 POS_Q = 1.0 / 64.0      # 0.0156 units (~0.18 mm RMS) for small models/wheels and legacy v6-v8
@@ -957,13 +958,14 @@ def pack(blob: bytes, version: int = VERSION) -> bytes:
 def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray, oy: np.ndarray,
                      bone: np.ndarray, bones: list[dict], raw_mdl: bytes, paths: list[str], skins: list,
                      meshes: list, slots: list[int], uv_free: list[bool]) -> bytes:
-    """Build a self-contained compact LOD1 blob (~18% tris, capped at LOD1_MAX_TRIS, tiny interior bones
-    folded into root bone, zero tangents needed at >700u). Uses exact main_blob header layout so
-    runtime.lua parses it with zero extra parser code."""
+    """Build a self-contained compact 1-bone rigid LOD1 blob (~16% tris, capped at LOD1_MAX_TRIS,
+    all m==0 geometry collapsed onto root_bone so each material slot draws in a single IMesh/push,
+    zero tangents needed at >550u). Runtime REVISION 10 automatically falls back to multi-bone LOD0
+    whenever an entity opens an exterior pose (doors/hood/trunk/turret) or manipulates non-root bones.
+    Uses exact main_blob header layout so runtime.lua parses it with zero extra parser code."""
     from model_screen import meshopt
     from . import coarse
 
-    bone_pts: dict[int, list[np.ndarray]] = defaultdict(list)
     bone_tris: dict[int, int] = defaultdict(int)
     m0_total = 0
     for mi, (key, st, _cnt, t) in enumerate(meshes):
@@ -974,34 +976,21 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
         m0_total += len(T)
         tb = bone[T[:, 0]]
         for bb in np.unique(tb):
-            sub = T[tb == bb]
-            bi = int(bb)
-            bone_tris[bi] += len(sub)
-            bone_pts[bi].append(P[np.unique(sub)])
+            bone_tris[int(bb)] += int((tb == bb).sum())
 
     if m0_total < LOD1_MIN_TRIS:
         return b""
 
     root_bone = max(bone_tris, key=bone_tris.get) if bone_tris else 0
-    major_bones = {root_bone}
-    for bb, pts_list in bone_pts.items():
-        pts = np.concatenate(pts_list)
-        ext = float((pts.max(0) - pts.min(0)).max())
-        if ext >= 24.0 or bone_tris[bb] >= 3000:
-            major_bones.add(bb)
 
     slot_uvf = {slots[mi]: uv_free[mi] for mi in range(len(meshes))}
-    buckets: dict[tuple[int, int], list[np.ndarray]] = defaultdict(list)
+    buckets: dict[int, list[np.ndarray]] = defaultdict(list)
     for mi, (key, st, _cnt, t) in enumerate(meshes):
         _b, m_id, _k = key
         if m_id != 0 or not len(t):
             continue
         T = np.asarray(t, np.int64) + st
-        sl = slots[mi]
-        tb = bone[T[:, 0]]
-        for bb in np.unique(tb):
-            eb = int(bb) if int(bb) in major_bones else root_bone
-            buckets[(sl, eb)].append(T[tb == bb])
+        buckets[slots[mi]].append(T)
 
     target_total = min(LOD1_MAX_TRIS, max(LOD1_MIN_TARGET, int(round(m0_total * LOD1_TARGET_RATIO))))
     ratio = target_total / max(1, m0_total)
@@ -1012,7 +1001,7 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
     Uq_l1 = np.round(U / LOD1_UV_Q).astype(np.int32)
 
     chunks = []
-    for (sl, eb), tlist in sorted(buckets.items()):
+    for sl, tlist in sorted(buckets.items()):
         T = np.concatenate(tlist) if len(tlist) > 1 else tlist[0]
         if len(T) > 20:
             verts = np.unique(T)
@@ -1037,10 +1026,10 @@ def _build_lod1_blob(P: np.ndarray, N: np.ndarray, U: np.ndarray, ox: np.ndarray
         g_e = _encode_group_cpp(Pq_l1, ox, oy, Uq_l1, T_s, LOD1_POS_Q, uvf, deadzone=LOD1_DEADZONE)
         if g_e is None:
             continue
-        # bit 0 (has_tan) = 0 on LOD1: skips tangent rebuild at >700u distance (uses unit orthogonal tangent)
+        # bit 0 (has_tan) = 0 on LOD1: skips tangent rebuild at >550u distance (uses unit orthogonal tangent)
         fl = (2 if uvf else 0) | ((g_e["norm_mode"] & 3) << 2)
-        g_e.update(b=ALWAYS_VISIBLE_BP, m=0, slot=sl, bone=eb, flags=fl, uv_q=LOD1_UV_Q,
-                   ptb=bones[eb]["ptb"], ikind=0)
+        g_e.update(b=ALWAYS_VISIBLE_BP, m=0, slot=sl, bone=root_bone, flags=fl, uv_q=LOD1_UV_Q,
+                   ptb=bones[root_bone]["ptb"], ikind=0)
         chunks.append(g_e)
 
     if not chunks:
@@ -1377,8 +1366,11 @@ def _encode_v9(mdl: Path, resolver, meshes_tris: dict | None = None,
             alt_b = b""
         return main_b, alt_b, saved
 
+    p_bytes = V10_PART_BYTES if is_v10 else PART_BYTES
+    d_bytes = V10_PART_BYTES if is_v10 else DEF_PART_BYTES
+
     def _pack_pair(main_b: bytes, alt_b: bytes) -> tuple[bytes, bytes]:
-        return _pack_parts_v9(main_b, PART_BYTES), (_pack_parts_v9(alt_b, PART_BYTES) if alt_b else b"")
+        return _pack_parts_v9(main_b, p_bytes), (_pack_parts_v9(alt_b, p_bytes) if alt_b else b"")
 
     rem_tris_tot = sum(len(t) for _, _, _, t in rem_meshes)
     best_pair = None
@@ -1415,11 +1407,11 @@ def _encode_v9(mdl: Path, resolver, meshes_tris: dict | None = None,
         best_pair = _pack_pair(mb_p, ab_p)
 
     main_packed, alt_packed = best_pair
-    def_packed = _pack_parts_v9(def_blob, DEF_PART_BYTES)
+    def_packed = _pack_parts_v9(def_blob, d_bytes)
     if not is_v10:
         return b"GMOS" + bytes([9]) + def_packed + main_packed
 
-    lod1_packed = _pack_parts_v9(lod1_blob, PART_BYTES) if lod1_blob else b""
+    lod1_packed = _pack_parts_v9(lod1_blob, p_bytes) if lod1_blob else b""
     hdr_len = 5 + 18
     def_part_bytes = def_packed if def_blob else b""
     def_off = hdr_len if def_part_bytes else 0

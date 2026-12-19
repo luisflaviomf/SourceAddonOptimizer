@@ -7,14 +7,15 @@
 if SERVER then return end
 
 local VERSION = 10         -- GMOS stream format (encoder.VERSION); this runtime reads 6, 7, 8, 9 and 10
-local REVISION = 9         -- runtime behaviour: 2 = view models, material overrides, candidate materials;
+local REVISION = 10        -- runtime behaviour: 2 = view models, material overrides, candidate materials;
                            -- 3 = strips longer than one game mesh are cut (they froze the game);
                            -- 4 = bullet marks on the stream (the server part is server.lua);
                            -- 5 = format 7 (positions and UVs predicted along the strips);
                            -- 6 = faster build, the same meshes (12 largest bench models in the game: 3.04 -> 1.93 s);
                            -- 7 = format 8 (big streams in LZMA parts, one part decompressed per frame);
                            -- 8 = format 9 (dual-graph + oct-fan + conformal UV + mirror/rot/pool + wheel bone-override);
-                           -- 9 = format 10 (draw-call batching + lazy m>0 alt + adaptive LOD1 + shared wheel probe + fast LuaJIT)
+                           -- 9 = format 10 (draw-call batching + lazy m>0 alt + adaptive LOD1 + shared wheel probe + fast LuaJIT);
+                           -- 10 = zero-spike 1-slot aim scheduler + water-RT skip + GMC1 warm cache + stationary bone/probe cache
 if GMOS and ((GMOS.VERSION or 0) > VERSION
              or ((GMOS.VERSION or 0) == VERSION and (GMOS.REVISION or 1) >= REVISION)) then
     -- an equal or newer runtime is already loaded: only merge this addon's manifest
@@ -36,13 +37,16 @@ local G = GMOS
 local cv_enable = CreateClientConVar("gmo_stream", "1", true, false, "Draw optimized model geometry streams")
 local cv_far = CreateClientConVar("gmo_stream_far", "2400", true, false, "Beyond this distance the coarse model is drawn")
 local cv_lod1 = CreateClientConVar("gmo_stream_lod1", "550", true, false, "Beyond this distance compact LOD1 is drawn (0 = always LOD0)")
-local cv_budget = CreateClientConVar("gmo_stream_budget_ms", "4", true, false, "Decode time per frame")
+local cv_budget = CreateClientConVar("gmo_stream_budget_ms", "4", true, false, "Decode time per frame (initial boot)")
+local cv_upgrade_ms = CreateClientConVar("gmo_stream_upgrade_ms", "2", true, false, "LOD1->LOD0 upgrade time per frame (ms)")
+local cv_cache_mb = CreateClientConVar("gmo_stream_cache_mb", "128", true, false, "MB of pre-decoded geometry cached in data/gmos/ (0 disables)")
 local cv_decals = CreateClientConVar("gmo_stream_decals", "1", true, false,
     "Bullet marks on optimized models (the game's own marks do not show on them)")
 
-local byte, sub, find, floor, ldexp = string.byte, string.sub, string.find, math.floor, math.ldexp
+local byte, char, sub, find, floor, ldexp, frexp = string.byte, string.char, string.sub, string.find, math.floor, math.ldexp, math.frexp
 local band, rshift = bit.band, bit.rshift
 local MAX_STRIP = 65534    -- vertices of one strip IMesh: the game takes 65535, an even cut keeps the winding
+local EMIT_MAX_STRIP = 16384 -- V9/V10 chunk cap (even): 4x smaller max single-frame GPU upload burst
 local ALWAYS_BP = 65535    -- canonical bodypart id for single-choice bodyparts (always visible)
 
 function G.AddManifest(t)
@@ -346,7 +350,7 @@ function V9.read_v10_offsets(raw)
     return v9_u32(raw, 6), v9_u32(raw, 10), v9_u32(raw, 14), v9_u32(raw, 18), (a and b and (a + b * 256) or 0)
 end
 
-function V9.read_parts(raw, pos, path)
+function V9.read_parts(raw, pos, path, yield)
     local nparts = byte(raw, pos)
     pos = pos + 1
     if nparts == 0 then return "", pos end
@@ -358,6 +362,7 @@ function V9.read_parts(raw, pos, path)
         parts[k] = util.Decompress(sub(raw, pos + 4, pos + 3 + sz))
         if not parts[k] then error("decompress failed " .. tostring(path)) end
         pos = pos + 4 + sz
+        if yield then yield() end
     end
     return table.concat(parts), pos
 end
@@ -369,7 +374,7 @@ function V9.read_compact(blob, pos, count, signed, yield)
     local base = pos - 1
     local i0 = 1
     while i0 <= count do
-        local i1 = i0 + 32767
+        local i1 = i0 + 16383
         if i1 > count then i1 = count end
         for i = i0, i1 do vals[i] = byte(blob, base + i) end
         i0 = i1 + 1
@@ -397,9 +402,11 @@ function V9.read_compact(blob, pos, count, signed, yield)
             end
         end
         pos = pos + nb * nov
+        if yield and nov >= 4096 then yield() end
         local oi = 0
         for i = 1, count do
             if vals[i] == 255 then oi = oi + 1; vals[i] = 255 + ov[oi] end
+            if yield and band(i, 16383) == 0 then yield() end
         end
     end
     if signed then
@@ -407,6 +414,7 @@ function V9.read_compact(blob, pos, count, signed, yield)
             local v = vals[i]
             local h = rshift(v, 1)
             vals[i] = (band(v, 1) == 0) and h or (-h - 1)
+            if yield and band(i, 16383) == 0 then yield() end
         end
     end
     return vals, pos
@@ -574,7 +582,7 @@ function V9.decode_conn_pos(blob, op_base, cur, nop, nP, pos_q, ex_all, px_all, 
 
                         sp = sp + 1; sa[sp], sb[sp], so[sp], spe[sp], sca[sp], scb[sp], sco[sp] = pa, vx, pb, t_cnt, 2, 3, 1
                         sp = sp + 1; sa[sp], sb[sp], so[sp], spe[sp], sca[sp], scb[sp], sco[sp] = vx, pb, pa, t_cnt, 3, 1, 2
-                        if yield and band(t_cnt, 4095) == 0 then yield() end
+                        if yield and band(t_cnt, 1023) == 0 then yield() end
                     elseif op2 ~= 0 then
                         local vx
                         if op2 == 2 or op2 == 3 then vx = oo_v[oo_h[pb]]
@@ -625,12 +633,13 @@ function V9.decode_conn_pos(blob, op_base, cur, nop, nP, pos_q, ex_all, px_all, 
                         d_cnt, oo_cnt, oi_cnt = v9_mark_edge_any(vx, pb, t_cnt, 2, d_head, d_next, d_to, d_ti, d_k, d_cnt, oo_h, oo_n, oo_v, oo_cnt, oi_h, oi_n, oi_v, oi_cnt)
                         sp = sp + 1; sa[sp], sb[sp], so[sp], spe[sp], sca[sp], scb[sp], sco[sp] = pa, vx, pb, t_cnt, 2, 3, 1
                         sp = sp + 1; sa[sp], sb[sp], so[sp], spe[sp], sca[sp], scb[sp], sco[sp] = vx, pb, pa, t_cnt, 3, 1, 2
-                        if yield and band(t_cnt, 4095) == 0 then yield() end
+                        if yield and band(t_cnt, 1023) == 0 then yield() end
                     end
                 end
             end
         end
     end
+    if yield then yield() end
     cur.op, cur.ex, cur.p = op_cur, ex_cur, p_cur
     return T0, T1, T2, PX, PY, PZ, p_emit, p_cb, p_ca, p_copp, d_head, d_next, d_to, d_ti, d_k
 end
@@ -653,6 +662,7 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
             local nz = (-e20x) * e01y - (-e20y) * e01x
             fnx[ti], fny[ti], fnz[ti] = nx, ny, nz
             area = area + sqrt_(nx * nx + ny * ny + nz * nz)
+            if yield and band(ti, 2047) == 0 then yield() end
         end
     elseif norm_mode == 2 then
         -- Unweighted fast path: ZERO acos(), ZERO edge-length sqrts!
@@ -673,6 +683,7 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
             else
                 fux[ti], fuy[ti], fuz[ti] = 0, 0, 1
             end
+            if yield and band(ti, 2047) == 0 then yield() end
         end
     else
         fux, fuy, fuz, ang = {}, {}, {}, {}
@@ -708,9 +719,10 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
             ang[b3 + 1] = acos_(d0)
             ang[b3 + 2] = acos_(d1)
             ang[b3 + 3] = acos_(d2)
+            if yield and band(ti, 1023) == 0 then yield() end
         end
     end
-    if yield and nT >= 4096 then yield() end
+    if yield then yield() end
 
     -- Single-pass manifold edge pairing (closure-free, inlined find_unique & path-halving UF, byte-cached bits!)
     local nC = nT * 3
@@ -790,9 +802,10 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
             end
             e1 = d_next[e1]
         end
+        if yield and band(u, 1023) == 0 then yield() end
     end
     cur.nb, cur.ub = nb_cur, ub_cur
-    if yield and nT >= 4096 then yield() end
+    if yield then yield() end
 
     -- Zero-hash smoothing fan assignment: stores -fid in par_n[root] in-place!
     local fid_of_c, ax_f, ay_f, az_f = {}, {}, {}, {}
@@ -823,6 +836,7 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
                 if c ~= r then par_n[c] = r end
                 fid_of_c[c] = fid
             end
+            if yield and band(ti, 2047) == 0 then yield() end
         end
     elseif norm_mode == 2 then
         for ti = 1, nT do
@@ -850,6 +864,7 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
                 if c ~= r then par_n[c] = r end
                 fid_of_c[c] = fid
             end
+            if yield and band(ti, 2047) == 0 then yield() end
         end
     else
         for ti = 1, nT do
@@ -878,6 +893,7 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
                 if c ~= r then par_n[c] = r end
                 fid_of_c[c] = fid
             end
+            if yield and band(ti, 2047) == 0 then yield() end
         end
     end
 
@@ -896,12 +912,13 @@ function V9.decode_edges_nrm(blob, nb_base, ub_base, cur, nT, nP, T0, T1, T2, PX
         local pox, poy = v9_vec_to_oct(pxn, pyn, pzn)
         f_cur = f_cur + 1
         fnx_d[fid], fny_d[fid], fnz_d[fid] = v9_oct_to_vec(pox + nrx_all[f_cur], poy + nry_all[f_cur])
+        if yield and band(fid, 2047) == 0 then yield() end
     end
     cur.f = f_cur
     return fid_of_c, n_fid, fnx_d, fny_d, fnz_d, par_u, area
 end
 
-function V9.decode_uvs(cur, nT, T0, T1, T2, PX, PY, PZ, p_emit, p_cb, p_ca, p_copp, par_u, uv_free, uv_q, uru_all, urv_all)
+function V9.decode_uvs(cur, nT, T0, T1, T2, PX, PY, PZ, p_emit, p_cb, p_ca, p_copp, par_u, uv_free, uv_q, uru_all, urv_all, yield)
     if uv_free then return nil, nil, nil end
     local nC = nT * 3
     local uid_of_c = {}
@@ -924,6 +941,7 @@ function V9.decode_uvs(cur, nT, T0, T1, T2, PX, PY, PZ, p_emit, p_cb, p_ca, p_co
         end
         if c ~= r then par_u[c] = r end
         uid_of_c[c] = uid
+        if yield and band(c, 4095) == 0 then yield() end
     end
     local uv_seen, uv_u, uv_v = {}, {}, {}
     for i = 1, n_uid do uv_seen[i] = false end
@@ -973,6 +991,7 @@ function V9.decode_uvs(cur, nT, T0, T1, T2, PX, PY, PZ, p_emit, p_cb, p_ca, p_co
                 prev_u, prev_v = au, av
             end
         end
+        if yield and band(ti, 2047) == 0 then yield() end
     end
     cur.uf = uf_cur
     local uv_uf, uv_vf = {}, {}
@@ -980,7 +999,7 @@ function V9.decode_uvs(cur, nT, T0, T1, T2, PX, PY, PZ, p_emit, p_cb, p_ca, p_co
     return uid_of_c, uv_uf, uv_vf
 end
 
-function V9.build_tangents(nT, T0, T1, T2, PX, PY, PZ, uv_free, uid_of_c, uv_uf, uv_vf, fid_of_c, n_fid, fnx_d, fny_d, fnz_d)
+function V9.build_tangents(nT, T0, T1, T2, PX, PY, PZ, uv_free, uid_of_c, uv_uf, uv_vf, fid_of_c, n_fid, fnx_d, fny_d, fnz_d, yield)
     local SX, SY, SZ, BX, BY, BZ = {}, {}, {}, {}, {}, {}
     for fid = 1, n_fid do SX[fid], SY[fid], SZ[fid], BX[fid], BY[fid], BZ[fid] = 0, 0, 0, 0, 0, 0 end
     if uv_free then
@@ -1007,6 +1026,7 @@ function V9.build_tangents(nT, T0, T1, T2, PX, PY, PZ, uv_free, uid_of_c, uv_uf,
                 SX[f2], SY[f2], SZ[f2] = SX[f2] + sx, SY[f2] + sy, SZ[f2] + sz
                 BX[f2], BY[f2], BZ[f2] = BX[f2] + bx, BY[f2] + by, BZ[f2] + bz
             end
+            if yield and band(ti, 2047) == 0 then yield() end
         end
     else
         for ti = 1, nT do
@@ -1033,6 +1053,7 @@ function V9.build_tangents(nT, T0, T1, T2, PX, PY, PZ, uv_free, uid_of_c, uv_uf,
                 SX[f2], SY[f2], SZ[f2] = SX[f2] + sx, SY[f2] + sy, SZ[f2] + sz
                 BX[f2], BY[f2], BZ[f2] = BX[f2] + bx, BY[f2] + by, BZ[f2] + bz
             end
+            if yield and band(ti, 2047) == 0 then yield() end
         end
     end
     local FTX, FTY, FTZ, FTW = {}, {}, {}, {}
@@ -1052,13 +1073,14 @@ function V9.build_tangents(nT, T0, T1, T2, PX, PY, PZ, uv_free, uid_of_c, uv_uf,
         else
             FTX[fid], FTY[fid], FTZ[fid], FTW[fid] = 0, 1, 0, 1
         end
+        if yield and band(fid, 2047) == 0 then yield() end
     end
     return FTX, FTY, FTZ, FTW
 end
 
 -- Closure-free weld corners sharing (pos_id, normal_fan, uv_island) into compact GPU vertex arrays (1..nV)
 function V9.weld_verts(nT, nP, T0, T1, T2, PX, PY, PZ, fid_of_c, fnx_d, fny_d, fnz_d,
-                       FTX, FTY, FTZ, FTW, uv_free, uid_of_c, uv_uf, uv_vf, hastan)
+                       FTX, FTY, FTZ, FTW, uv_free, uid_of_c, uv_uf, uv_vf, hastan, yield)
     local vp_h, vp_n, vp_f, vp_u, nV = {}, {}, {}, {}, 0
     for i = 1, nP do vp_h[i] = 0 end
     local VX, VY, VZ, VNX, VNY, VNZ, VU, VV = {}, {}, {}, {}, {}, {}, {}, {}
@@ -1139,6 +1161,7 @@ function V9.weld_verts(nT, nP, T0, T1, T2, PX, PY, PZ, fid_of_c, fnx_d, fny_d, f
             if hastan then VTX[e], VTY[e], VTZ[e], VTW[e] = FTX[fid], FTY[fid], FTZ[fid], FTW[fid] end
         end
         VC2[ti] = e
+        if yield and band(ti, 2047) == 0 then yield() end
     end
     return {
         nT = nT, nV = nV, VC0 = VC0, VC1 = VC1, VC2 = VC2,
@@ -1147,11 +1170,529 @@ function V9.weld_verts(nT, nP, T0, T1, T2, PX, PY, PZ, fid_of_c, fnx_d, fny_d, f
     }
 end
 
+-- ------------------------------------------------------------------ GMC1 warm disk cache (data/gmos/*.dat)
+-- Stores already-decoded, already-stripped chunks (12-14 B/vert + 2 B/idx) so Session 2 skips 100% of
+-- LZMA + dual-graph DFS + smoothing-fan normals + UV + tangent + weld + stripification (8-18x faster!).
+local GMC = {
+    X = {}, Y = {}, Z = {}, NX = {}, NY = {}, NZ = {}, U = {}, V = {},
+    TX = {}, TY = {}, TZ = {}, TW = {}, S = {},
+    q = {}, bytes = -1, next_w = 0, dir_ok = false,
+}
+G.stats = G.stats or (old and old.stats) or { cache_hits = 0, cache_misses = 0, cache_writes = 0 }
+
+function GMC.enabled()
+    return cv_cache_mb:GetFloat() > 0 and file and file.Write ~= nil and file.Exists ~= nil and file.CreateDir ~= nil
+end
+
+function GMC.u16(v)
+    return char(band(v, 255), band(rshift(v, 8), 255))
+end
+
+function GMC.u32(v)
+    return char(band(v, 255), band(rshift(v, 8), 255), band(rshift(v, 16), 255), band(rshift(v, 24), 255))
+end
+
+function GMC.f32(x)
+    if x ~= x or x == math.huge or x == -math.huge or x == 0 then return "\0\0\0\0" end
+    local sign = 0
+    if x < 0 then sign = 128; x = -x end
+    local m, e = frexp(x)
+    e = e + 126
+    if e <= 0 then return "\0\0\0\0" end
+    if e >= 255 then return char(0, 0, 128, sign + 127) end
+    m = floor_((m * 2 - 1) * 8388608 + 0.5)
+    if m >= 8388608 then m = 0; e = e + 1 end
+    local b1 = m % 256
+    local b2 = floor_(m / 256) % 256
+    local b3 = floor_(m / 65536) + (e % 2) * 128
+    local b4 = sign + floor_(e / 2)
+    return char(b1, b2, b3, b4)
+end
+
+function GMC.key(st, sec)
+    if not st.gmc_h1 then
+        local sig = tostring(st.path or "") .. "\0" .. tostring(st.fsize or 0) .. "\0" .. (st.hdr23 or "")
+        local h1, h2 = 2166136261, 3735928559
+        for i = 1, #sig do
+            local c = byte(sig, i)
+            h1 = (h1 * 131 + c) % 4294967296
+            h2 = (h2 * 65599 + c + 17) % 4294967296
+        end
+        st.gmc_h1, st.gmc_h2 = h1, h2
+    end
+    return string.format("gmos/%08x%08x_%s.dat", st.gmc_h1, st.gmc_h2, sec), st.gmc_h1, st.gmc_h2
+end
+
+function GMC.mat12(M)
+    if M.Unpack then
+        local a1, a2, a3, a4, b1, b2, b3, b4, c1, c2, c3, c4 = M:Unpack()
+        return a1, a2, a3, a4, b1, b2, b3, b4, c1, c2, c3, c4
+    end
+    local r1, r2, r3 = M[1], M[2], M[3]
+    return r1[1], r1[2], r1[3], r1[4], r2[1], r2[2], r2[3], r2[4], r3[1], r3[2], r3[3], r3[4]
+end
+
+function GMC.pack_chunk(S, slen, X, Y, Z, NX, NY, NZ, U, V, TX, TY, TZ, TW, hastan, posq, yield)
+    local remap, rlist, S2 = {}, {}, {}
+    local nV = 0
+    for i = 1, slen do
+        local vi = S[i]
+        local ni = remap[vi]
+        if not ni then
+            nV = nV + 1; ni = nV
+            remap[vi] = ni
+            rlist[ni] = vi
+        end
+        S2[i] = ni
+    end
+    local minx, miny, minz = math.huge, math.huge, math.huge
+    local maxx, maxy, maxz = -math.huge, -math.huge, -math.huge
+    local minu, minv, maxu, maxv = math.huge, math.huge, -math.huge, -math.huge
+    for i = 1, nV do
+        local vi = rlist[i]
+        local x, y, z, u, v = X[vi], Y[vi], Z[vi], U[vi], V[vi]
+        if x < minx then minx = x end; if x > maxx then maxx = x end
+        if y < miny then miny = y end; if y > maxy then maxy = y end
+        if z < minz then minz = z end; if z > maxz then maxz = z end
+        if u < minu then minu = u end; if u > maxu then maxu = u end
+        if v < minv then minv = v end; if v > maxv then maxv = v end
+    end
+    local base_q = (posq and posq > 0) and posq or (1 / 64)
+    local dx, dy, dz = maxx - minx, maxy - miny, maxz - minz
+    local maxd = dx > dy and (dx > dz and dx or dz) or (dy > dz and dy or dz)
+    local px_s = base_q
+    if maxd >= 0 then
+        if maxd / (base_q * 0.25) <= 65530 then px_s = base_q * 0.25
+        elseif maxd / (base_q * 0.5) <= 65530 then px_s = base_q * 0.5 end
+    end
+    local pos32 = not (maxd >= 0 and maxd / px_s <= 65530)
+    local uv_s = 1 / 4096
+    local du, dv = maxu - minu, maxv - minv
+    local maxuv = du > dv and du or dv
+    local uv32 = not (maxuv >= 0 and maxuv / uv_s <= 65530)
+    local vflags = (hastan and 1 or 0) + (pos32 and 2 or 0) + (uv32 and 4 or 0)
+
+    local pf32 = GMC.f32
+    local parts = {}
+    local np = 1
+    parts[1] = GMC.u16(nV) .. GMC.u16(slen) .. char(vflags)
+    if not pos32 then
+        np = np + 1; parts[np] = pf32(minx) .. pf32(miny) .. pf32(minz) .. pf32(px_s)
+    end
+    if not uv32 then
+        np = np + 1; parts[np] = pf32(minu) .. pf32(minv) .. pf32(uv_s)
+    end
+    if not pos32 and not uv32 then
+        local inv_p, inv_u = 1 / px_s, 1 / uv_s
+        if hastan then
+            for i = 1, nV do
+                local vi = rlist[i]
+                local qx = floor_((X[vi] - minx) * inv_p + 0.5)
+                local qy = floor_((Y[vi] - miny) * inv_p + 0.5)
+                local qz = floor_((Z[vi] - minz) * inv_p + 0.5)
+                local ncx, ncy = pack_ubyte4(NX[vi], NY[vi], NZ[vi], 1)
+                local qu = floor_((U[vi] - minu) * inv_u + 0.5)
+                local qv = floor_((V[vi] - minv) * inv_u + 0.5)
+                local tcx, tcy = pack_ubyte4(TX[vi], TY[vi], TZ[vi], TW[vi])
+                np = np + 1
+                parts[np] = char(
+                    band(qx, 255), band(rshift(qx, 8), 255),
+                    band(qy, 255), band(rshift(qy, 8), 255),
+                    band(qz, 255), band(rshift(qz, 8), 255),
+                    ncx, ncy,
+                    band(qu, 255), band(rshift(qu, 8), 255),
+                    band(qv, 255), band(rshift(qv, 8), 255),
+                    tcx, tcy
+                )
+                if yield and band(i, 4095) == 0 then yield() end
+            end
+        else
+            for i = 1, nV do
+                local vi = rlist[i]
+                local qx = floor_((X[vi] - minx) * inv_p + 0.5)
+                local qy = floor_((Y[vi] - miny) * inv_p + 0.5)
+                local qz = floor_((Z[vi] - minz) * inv_p + 0.5)
+                local ncx, ncy = pack_ubyte4(NX[vi], NY[vi], NZ[vi], 1)
+                local qu = floor_((U[vi] - minu) * inv_u + 0.5)
+                local qv = floor_((V[vi] - minv) * inv_u + 0.5)
+                np = np + 1
+                parts[np] = char(
+                    band(qx, 255), band(rshift(qx, 8), 255),
+                    band(qy, 255), band(rshift(qy, 8), 255),
+                    band(qz, 255), band(rshift(qz, 8), 255),
+                    ncx, ncy,
+                    band(qu, 255), band(rshift(qu, 8), 255),
+                    band(qv, 255), band(rshift(qv, 8), 255)
+                )
+                if yield and band(i, 4095) == 0 then yield() end
+            end
+        end
+    else
+        local inv_p, inv_u = 1 / px_s, 1 / uv_s
+        for i = 1, nV do
+            local vi = rlist[i]
+            local ps
+            if pos32 then
+                ps = pf32(X[vi]) .. pf32(Y[vi]) .. pf32(Z[vi])
+            else
+                local qx = floor_((X[vi] - minx) * inv_p + 0.5)
+                local qy = floor_((Y[vi] - miny) * inv_p + 0.5)
+                local qz = floor_((Z[vi] - minz) * inv_p + 0.5)
+                ps = char(band(qx, 255), band(rshift(qx, 8), 255), band(qy, 255), band(rshift(qy, 8), 255),
+                          band(qz, 255), band(rshift(qz, 8), 255))
+            end
+            local ncx, ncy = pack_ubyte4(NX[vi], NY[vi], NZ[vi], 1)
+            local us
+            if uv32 then
+                us = pf32(U[vi]) .. pf32(V[vi])
+            else
+                local qu = floor_((U[vi] - minu) * inv_u + 0.5)
+                local qv = floor_((V[vi] - minv) * inv_u + 0.5)
+                us = char(band(qu, 255), band(rshift(qu, 8), 255), band(qv, 255), band(rshift(qv, 8), 255))
+            end
+            np = np + 1
+            if hastan then
+                local tcx, tcy = pack_ubyte4(TX[vi], TY[vi], TZ[vi], TW[vi])
+                parts[np] = ps .. char(ncx, ncy) .. us .. char(tcx, tcy)
+            else
+                parts[np] = ps .. char(ncx, ncy) .. us
+            end
+            if yield and band(i, 4095) == 0 then yield() end
+        end
+    end
+    local i = 1
+    while i + 3 <= slen do
+        local a, b, c, d = S2[i], S2[i + 1], S2[i + 2], S2[i + 3]
+        np = np + 1
+        parts[np] = char(
+            band(a, 255), band(rshift(a, 8), 255),
+            band(b, 255), band(rshift(b, 8), 255),
+            band(c, 255), band(rshift(c, 8), 255),
+            band(d, 255), band(rshift(d, 8), 255)
+        )
+        i = i + 4
+        if yield and band(i, 16383) == 1 then yield() end
+    end
+    while i <= slen do
+        local a = S2[i]
+        np = np + 1; parts[np] = char(band(a, 255), band(rshift(a, 8), 255))
+        i = i + 1
+    end
+    return table.concat(parts)
+end
+
+function GMC.evict_lru(keep_path)
+    local lim_mb = cv_cache_mb:GetFloat()
+    if lim_mb <= 0 or not file.Find or not file.Size or not file.Delete then return end
+    local limit = lim_mb * 1048576
+    local files = file.Find("gmos/*.dat", "DATA")
+    if not files then GMC.bytes = 0; return end
+    local total = 0
+    local entries = {}
+    for i = 1, #files do
+        local p = "gmos/" .. files[i]
+        local sz = file.Size(p, "DATA") or 0
+        if sz > 0 then
+            total = total + sz
+            local t = file.Time and file.Time(p, "DATA") or 0
+            entries[#entries + 1] = { p = p, sz = sz, t = t }
+        end
+    end
+    GMC.bytes = total
+    if total <= limit then return end
+    table.sort(entries, function(a, b) return a.t < b.t end)
+    local target = limit * 0.85
+    for i = 1, #entries do
+        if total <= target then break end
+        local e = entries[i]
+        if e.p ~= keep_path then
+            file.Delete(e.p)
+            total = total - e.sz
+        end
+    end
+    GMC.bytes = total
+end
+
+function GMC.flush_one()
+    local q = GMC.q
+    if #q == 0 or not GMC.enabled() then return false end
+    local item = table.remove(q, 1)
+    if not GMC.dir_ok then file.CreateDir("gmos"); GMC.dir_ok = true end
+    local data = item.data
+    local final_p = item.path
+    local tmp_p = sub(final_p, 1, #final_p - 4) .. ".tmp.dat"
+    if file.Rename then
+        file.Write(tmp_p, data)
+        if file.Exists(final_p, "DATA") and file.Delete then file.Delete(final_p) end
+        if not file.Rename(tmp_p, final_p) then
+            file.Write(final_p, data)
+            if file.Delete and file.Exists(tmp_p, "DATA") then file.Delete(tmp_p) end
+        end
+    else
+        file.Write(final_p, data)
+    end
+    G.stats.cache_writes = (G.stats.cache_writes or 0) + 1
+    if GMC.bytes < 0 then
+        GMC.evict_lru(final_p)
+    else
+        GMC.bytes = GMC.bytes + #data
+        if GMC.bytes > cv_cache_mb:GetFloat() * 1048576 then
+            GMC.evict_lru(final_p)
+        end
+    end
+    return true
+end
+
+function GMC.enqueue(st, sec, info, groups_list, gi_after_main, gi_after_alt)
+    if not GMC.enabled() then return end
+    local cpath, h1, h2 = GMC.key(st, sec)
+    local pu16, pu32, pf32 = GMC.u16, GMC.u32, GMC.f32
+    local parts = {}
+    local np = 0
+    local function put(s) np = np + 1; parts[np] = s end
+    put("GMC1\1")
+    put(pu32(h1)); put(pu32(h2))
+    put(pu32(gi_after_main or 0)); put(pu32(gi_after_alt or 0))
+    local il = info.illum
+    local ix, iy, iz = 0, 0, 0
+    if il then
+        if il.Unpack then ix, iy, iz = il:Unpack()
+        elseif il.x then ix, iy, iz = il.x, il.y, il.z
+        elseif il[1] then ix, iy, iz = il[1], il[2], il[3] end
+    end
+    put(pf32(ix) .. pf32(iy) .. pf32(iz) .. pf32(info.posq or (1 / 32)))
+    put(pu16(st.nbodyparts or info.nbodyparts or 0))
+    local ntex = 0
+    while info.mats and info.mats[ntex] ~= nil do ntex = ntex + 1 end
+    put(pu16(ntex))
+    for i = 0, ntex - 1 do put(info.mats[i] .. "\0") end
+    local nfam, nref = 0, 0
+    while info.skins and info.skins[nfam] ~= nil do nfam = nfam + 1 end
+    if nfam > 0 then
+        local row0 = info.skins[0]
+        while row0[nref] ~= nil do nref = nref + 1 end
+    end
+    put(pu16(nfam) .. pu16(nref))
+    for fam = 0, nfam - 1 do
+        local row = info.skins[fam]
+        for r = 0, nref - 1 do put(pu16(row[r] or 0)) end
+    end
+    local valid_g = {}
+    for i = 1, #groups_list do
+        local g = groups_list[i]
+        if g.cap and #g.cap > 0 then valid_g[#valid_g + 1] = g end
+    end
+    put(pu16(#valid_g))
+    for i = 1, #valid_g do
+        local g = valid_g[i]
+        local ptb_id = g.ptb_id and 1 or 0
+        put(pu16(g.b) .. pu16(g.m) .. pu16(g.slot) .. pu16(g.bone)
+            .. char(ptb_id, g.hastan and 1 or 0) .. pf32(g.area or 0))
+        if ptb_id == 0 then
+            local p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12 = GMC.mat12(g.ptb)
+            put(pf32(p1) .. pf32(p2) .. pf32(p3) .. pf32(p4)
+                .. pf32(p5) .. pf32(p6) .. pf32(p7) .. pf32(p8)
+                .. pf32(p9) .. pf32(p10) .. pf32(p11) .. pf32(p12))
+        end
+        local gis = g.gis or {}
+        put(pu16(#gis))
+        for k = 1, #gis do put(pu16(gis[k])) end
+        local cap = g.cap
+        put(pu16(#cap))
+        for k = 1, #cap do put(cap[k]) end
+        g.cap = nil
+    end
+    local body = table.concat(parts)
+    local full = body .. "1CMG" .. pu32(#body + 8)
+    if #GMC.q < 24 then
+        GMC.q[#GMC.q + 1] = { path = cpath, data = full }
+    end
+end
+
+function GMC.try_load(st, sec, target_info, yield)
+    if not GMC.enabled() or not st.hdr23 or st.hdr23 == "" then return nil end
+    local cpath, want_h1, want_h2 = GMC.key(st, sec)
+    if not file.Exists(cpath, "DATA") then
+        G.stats.cache_misses = (G.stats.cache_misses or 0) + 1
+        return nil
+    end
+    local blob = file.Read(cpath, "DATA")
+    if not blob or #blob < 42 or sub(blob, 1, 5) ~= "GMC1\1"
+       or sub(blob, #blob - 7, #blob - 4) ~= "1CMG"
+       or v9_u32(blob, #blob - 3) ~= #blob then
+        if file.Delete then file.Delete(cpath) end
+        G.stats.cache_misses = (G.stats.cache_misses or 0) + 1
+        return nil
+    end
+    local h1, h2 = v9_u32(blob, 6), v9_u32(blob, 10)
+    if h1 ~= want_h1 or h2 ~= want_h2 then
+        if file.Delete then file.Delete(cpath) end
+        G.stats.cache_misses = (G.stats.cache_misses or 0) + 1
+        return nil
+    end
+    local gi_main, gi_alt = v9_u32(blob, 14), v9_u32(blob, 18)
+    local pos = 22
+    local function u8() local a = byte(blob, pos); pos = pos + 1; return a end
+    local function u16() local a, b = byte(blob, pos, pos + 1); pos = pos + 2; return a + b * 256 end
+    local function zstr() local e = find(blob, "\0", pos, true); local s = sub(blob, pos, e - 1); pos = e + 1; return s end
+    local ix, iy, iz = v9_f32(blob, pos), v9_f32(blob, pos + 4), v9_f32(blob, pos + 8); pos = pos + 12
+    local posq = v9_f32(blob, pos); pos = pos + 4
+    local nbp = u16()
+    local ntex = u16()
+    local raw_mats = {}
+    for i = 0, ntex - 1 do raw_mats[i] = zstr() end
+    local nfam, nref = u16(), u16()
+    local skins = {}
+    for fam = 0, nfam - 1 do
+        local row = {}
+        for r = 0, nref - 1 do row[r] = u16() end
+        skins[fam] = row
+    end
+    local info = target_info or {
+        illum = Vector(ix, iy, iz), posq = posq, mats = raw_mats, skins = skins,
+        groups = {}, groups_by_gi = {},
+    }
+    if not st.mats then st.mats = V9.resolve_mats(raw_mats, yield) end
+    if not GMC.id_mat then
+        GMC.id_mat = Matrix({ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, { 0, 0, 0, 1 } })
+    end
+    local CS_X, CS_Y, CS_Z = GMC.X, GMC.Y, GMC.Z
+    local CS_NX, CS_NY, CS_NZ = GMC.NX, GMC.NY, GMC.NZ
+    local CS_U, CS_V = GMC.U, GMC.V
+    local CS_TX, CS_TY, CS_TZ, CS_TW = GMC.TX, GMC.TY, GMC.TZ, GMC.TW
+    local CS_S = GMC.S
+    local groups_out = info.groups
+    local groups_by_gi = info.groups_by_gi
+    local ng = u16()
+    for _ = 1, ng do
+        local b, m, slot, bone = u16(), u16(), u16(), u16()
+        local ptb_id = (u8() ~= 0)
+        local g_hastan = (u8() ~= 0)
+        local area = v9_f32(blob, pos); pos = pos + 4
+        local ptb
+        if ptb_id then
+            ptb = GMC.id_mat
+        else
+            local p1, p2, p3, p4 = v9_f32(blob, pos), v9_f32(blob, pos + 4), v9_f32(blob, pos + 8), v9_f32(blob, pos + 12)
+            local p5, p6, p7, p8 = v9_f32(blob, pos + 16), v9_f32(blob, pos + 20), v9_f32(blob, pos + 24), v9_f32(blob, pos + 28)
+            local p9, p10, p11, p12 = v9_f32(blob, pos + 32), v9_f32(blob, pos + 36), v9_f32(blob, pos + 40), v9_f32(blob, pos + 44)
+            pos = pos + 48
+            ptb = Matrix({ { p1, p2, p3, p4 }, { p5, p6, p7, p8 }, { p9, p10, p11, p12 }, { 0, 0, 0, 1 } })
+        end
+        local ngis = u16()
+        local gis = {}
+        for k = 1, ngis do gis[k] = u16() end
+        local nch = u16()
+        local chunks = {}
+        for c = 1, nch do
+            local nV, slen, vflags = u16(), u16(), u8()
+            local hastan = band(vflags, 1) ~= 0
+            local pos32 = band(vflags, 2) ~= 0
+            local uv32 = band(vflags, 4) ~= 0
+            local minx, miny, minz, px_s, minu, minv, uv_s
+            if not pos32 then
+                minx, miny, minz, px_s = v9_f32(blob, pos), v9_f32(blob, pos + 4), v9_f32(blob, pos + 8), v9_f32(blob, pos + 12)
+                pos = pos + 16
+            end
+            if not uv32 then
+                minu, minv, uv_s = v9_f32(blob, pos), v9_f32(blob, pos + 4), v9_f32(blob, pos + 8)
+                pos = pos + 12
+            end
+            if not pos32 and not uv32 then
+                if hastan then
+                    for i = 1, nV do
+                        local x0, x1 = byte(blob, pos), byte(blob, pos + 1)
+                        local y0, y1 = byte(blob, pos + 2), byte(blob, pos + 3)
+                        local z0, z1 = byte(blob, pos + 4), byte(blob, pos + 5)
+                        local ncx, ncy = byte(blob, pos + 6), byte(blob, pos + 7)
+                        local u0, u1 = byte(blob, pos + 8), byte(blob, pos + 9)
+                        local v0, v1 = byte(blob, pos + 10), byte(blob, pos + 11)
+                        local tcx, tcy = byte(blob, pos + 12), byte(blob, pos + 13)
+                        pos = pos + 14
+                        CS_X[i] = minx + (x0 + x1 * 256) * px_s
+                        CS_Y[i] = miny + (y0 + y1 * 256) * px_s
+                        CS_Z[i] = minz + (z0 + z1 * 256) * px_s
+                        CS_NX[i], CS_NY[i], CS_NZ[i] = unpack_code(ncx, ncy)
+                        CS_U[i] = minu + (u0 + u1 * 256) * uv_s
+                        CS_V[i] = minv + (v0 + v1 * 256) * uv_s
+                        CS_TX[i], CS_TY[i], CS_TZ[i], CS_TW[i] = unpack_code(tcx, tcy)
+                        if yield and band(i, 4095) == 0 then yield() end
+                    end
+                else
+                    for i = 1, nV do
+                        local x0, x1 = byte(blob, pos), byte(blob, pos + 1)
+                        local y0, y1 = byte(blob, pos + 2), byte(blob, pos + 3)
+                        local z0, z1 = byte(blob, pos + 4), byte(blob, pos + 5)
+                        local ncx, ncy = byte(blob, pos + 6), byte(blob, pos + 7)
+                        local u0, u1 = byte(blob, pos + 8), byte(blob, pos + 9)
+                        local v0, v1 = byte(blob, pos + 10), byte(blob, pos + 11)
+                        pos = pos + 12
+                        CS_X[i] = minx + (x0 + x1 * 256) * px_s
+                        CS_Y[i] = miny + (y0 + y1 * 256) * px_s
+                        CS_Z[i] = minz + (z0 + z1 * 256) * px_s
+                        CS_NX[i], CS_NY[i], CS_NZ[i] = unpack_code(ncx, ncy)
+                        CS_U[i] = minu + (u0 + u1 * 256) * uv_s
+                        CS_V[i] = minv + (v0 + v1 * 256) * uv_s
+                        if yield and band(i, 4095) == 0 then yield() end
+                    end
+                end
+            else
+                for i = 1, nV do
+                    if pos32 then
+                        CS_X[i], CS_Y[i], CS_Z[i] = v9_f32(blob, pos), v9_f32(blob, pos + 4), v9_f32(blob, pos + 8)
+                        pos = pos + 12
+                    else
+                        CS_X[i] = minx + (byte(blob, pos) + byte(blob, pos + 1) * 256) * px_s
+                        CS_Y[i] = miny + (byte(blob, pos + 2) + byte(blob, pos + 3) * 256) * px_s
+                        CS_Z[i] = minz + (byte(blob, pos + 4) + byte(blob, pos + 5) * 256) * px_s
+                        pos = pos + 6
+                    end
+                    CS_NX[i], CS_NY[i], CS_NZ[i] = unpack_code(byte(blob, pos), byte(blob, pos + 1))
+                    pos = pos + 2
+                    if uv32 then
+                        CS_U[i], CS_V[i] = v9_f32(blob, pos), v9_f32(blob, pos + 4)
+                        pos = pos + 8
+                    else
+                        CS_U[i] = minu + (byte(blob, pos) + byte(blob, pos + 1) * 256) * uv_s
+                        CS_V[i] = minv + (byte(blob, pos + 2) + byte(blob, pos + 3) * 256) * uv_s
+                        pos = pos + 4
+                    end
+                    if hastan then
+                        CS_TX[i], CS_TY[i], CS_TZ[i], CS_TW[i] = unpack_code(byte(blob, pos), byte(blob, pos + 1))
+                        pos = pos + 2
+                    end
+                    if yield and band(i, 4095) == 0 then yield() end
+                end
+            end
+            for i = 1, slen do
+                CS_S[i] = byte(blob, pos) + byte(blob, pos + 1) * 256
+                pos = pos + 2
+            end
+            if yield then yield() end
+            local obj = Mesh()
+            mesh.Begin(obj, MATERIAL_TRIANGLE_STRIP, slen - 2)
+            emit(CS_S, 1, slen, CS_X, CS_Y, CS_Z, CS_NX, CS_NY, CS_NZ, CS_U, CS_V, CS_TX, CS_TY, CS_TZ, CS_TW, hastan)
+            mesh.End()
+            chunks[c] = obj
+            if yield then yield() end
+        end
+        local gr = {
+            b = b, m = m, slot = slot, bone = bone, ptb = ptb, ptb_id = ptb_id,
+            hastan = g_hastan, chunks = chunks, area = area, gis = gis, gi = gis[1],
+        }
+        groups_out[#groups_out + 1] = gr
+        for k = 1, #gis do groups_by_gi[gis[k]] = gr end
+    end
+    G.stats.cache_hits = (G.stats.cache_hits or 0) + 1
+    return info, nbp, gi_main, gi_alt
+end
+
 -- Streaming draw-call batcher: merges all refs/mirrors/wheel spokes sharing (b, m, slot, bone)
--- into a single MATERIAL_TRIANGLE_STRIP IMesh (split cleanly at MAX_STRIP <= 65534, exact winding!).
+-- into MATERIAL_TRIANGLE_STRIP IMeshes (capped at min(MAX_STRIP, EMIT_MAX_STRIP) to prevent upload spikes!).
 local function v9_flush_bk(bk, yield)
     local slen = bk.slen
     if slen >= 3 then
+        if yield then yield() end
         local obj = Mesh()
         mesh.Begin(obj, MATERIAL_TRIANGLE_STRIP, slen - 2)
         emit(bk.S, 1, slen, bk.BX, bk.BY, bk.BZ, bk.BNX, bk.BNY, bk.BNZ,
@@ -1159,6 +1700,10 @@ local function v9_flush_bk(bk, yield)
         mesh.End()
         local ch = bk.chunks
         ch[#ch + 1] = obj
+        if bk.cap then
+            bk.cap[#bk.cap + 1] = GMC.pack_chunk(bk.S, slen, bk.BX, bk.BY, bk.BZ, bk.BNX, bk.BNY, bk.BNZ,
+                                                 bk.BU, bk.BV, bk.BTX, bk.BTY, bk.BTZ, bk.BTW, bk.hastan, bk.posq, yield)
+        end
         if yield then yield() end
     end
     bk.slen = 0
@@ -1172,20 +1717,26 @@ end
 function V9.batch_append(bk, nT, nV, VC0, VC1, VC2, VX, VY, VZ, VNX, VNY, VNZ, VU, VV, VTX, VTY, VTZ, VTW, hastan, flip_wind, yield)
     if nT <= 0 then return end
     local S = bk.S
-    local max_s = MAX_STRIP
+    local max_s = MAX_STRIP < EMIT_MAX_STRIP and MAX_STRIP or EMIT_MAX_STRIP
     -- Fast path: single-piece bucket (zero vertex copy, emit directly from VX..VW!)
     if bk.slen == 0 and bk.rem == 1 then
         local slen = 0
         local ch = bk.chunks
         for ti = 1, nT do
             if slen + 6 > max_s then
+                if yield then yield() end
                 local obj = Mesh()
                 mesh.Begin(obj, MATERIAL_TRIANGLE_STRIP, slen - 2)
                 emit(S, 1, slen, VX, VY, VZ, VNX, VNY, VNZ, VU, VV, VTX, VTY, VTZ, VTW, hastan)
                 mesh.End()
                 ch[#ch + 1] = obj
+                if bk.cap then
+                    bk.cap[#bk.cap + 1] = GMC.pack_chunk(S, slen, VX, VY, VZ, VNX, VNY, VNZ, VU, VV, VTX, VTY, VTZ, VTW, hastan, bk.posq, yield)
+                end
                 if yield then yield() end
                 slen = 0
+            elseif yield and band(ti, 2047) == 0 then
+                yield()
             end
             local a, b, c
             if flip_wind then a, b, c = VC0[ti], VC2[ti], VC1[ti]
@@ -1244,11 +1795,15 @@ function V9.batch_append(bk, nT, nV, VC0, VC1, VC2, VX, VY, VZ, VNX, VNY, VNZ, V
             end
         end
         if slen >= 3 then
+            if yield then yield() end
             local obj = Mesh()
             mesh.Begin(obj, MATERIAL_TRIANGLE_STRIP, slen - 2)
             emit(S, 1, slen, VX, VY, VZ, VNX, VNY, VNZ, VU, VV, VTX, VTY, VTZ, VTW, hastan)
             mesh.End()
             ch[#ch + 1] = obj
+            if bk.cap then
+                bk.cap[#bk.cap + 1] = GMC.pack_chunk(S, slen, VX, VY, VZ, VNX, VNY, VNZ, VU, VV, VTX, VTY, VTZ, VTW, hastan, bk.posq, yield)
+            end
             if yield then yield() end
         end
         bk.slen = 0
@@ -1288,6 +1843,8 @@ function V9.batch_append(bk, nT, nV, VC0, VC1, VC2, VX, VY, VZ, VNX, VNY, VNZ, V
             bk.slen = slen
             v9_flush_bk(bk, yield)
             slen = 0
+        elseif yield and band(ti, 2047) == 0 then
+            yield()
         end
         local ra, rb, rc
         if flip_wind then ra, rb, rc = VC0[ti], VC2[ti], VC1[ti]
@@ -1429,14 +1986,14 @@ function V9.decode_one_chunk(blob, streams, cur, g, pos_q, yield)
                             d_head, d_next, d_to, d_ti, d_k, norm_mode, uv_free, streams.nrx_all, streams.nry_all, yield)
     local uid_of_c, uv_uf, uv_vf =
         V9.decode_uvs(cur, g.nT, T0, T1, T2, PX, PY, PZ, pe, pcb, pca, pco, par_u, uv_free, g.uv_q,
-                      streams.uru_all, streams.urv_all)
+                      streams.uru_all, streams.urv_all, yield)
     local FTX, FTY, FTZ, FTW
     if hastan then
         FTX, FTY, FTZ, FTW = V9.build_tangents(g.nT, T0, T1, T2, PX, PY, PZ, uv_free, uid_of_c, uv_uf, uv_vf,
-                                               fid_of_c, n_fid, fnx_d, fny_d, fnz_d)
+                                               fid_of_c, n_fid, fnx_d, fny_d, fnz_d, yield)
     end
     local V = V9.weld_verts(g.nT, g.nP, T0, T1, T2, PX, PY, PZ, fid_of_c, fnx_d, fny_d, fnz_d,
-                            FTX, FTY, FTZ, FTW, uv_free, uid_of_c, uv_uf, uv_vf, hastan)
+                            FTX, FTY, FTZ, FTW, uv_free, uid_of_c, uv_uf, uv_vf, hastan, yield)
     V.area = area; V.flags = g.flags; V.ikind = g.ikind; V.ext = g.ext
     return V
 end
@@ -1475,6 +2032,7 @@ function V9.decode_def_blob(def_blob, yield, geo_only)
         else
             defs[i - 1] = V9.decode_one_chunk(def_blob, streams, cur, g, pos_q, yield)
         end
+        if yield then yield() end
     end
     return defs
 end
@@ -1510,9 +2068,9 @@ function V9.load_ext_defs(ext_path, yield, geo_only)
     local def_blob
     if ver == 10 then
         local def_off = V9.read_v10_offsets(raw)
-        def_blob = def_off > 0 and V9.read_parts(raw, def_off + 1, ext_path) or ""
+        def_blob = def_off > 0 and V9.read_parts(raw, def_off + 1, ext_path, yield) or ""
     else
-        def_blob = V9.read_parts(raw, 6, ext_path)
+        def_blob = V9.read_parts(raw, 6, ext_path, yield)
     end
     raw = nil
     local defs = V9.decode_def_blob(def_blob, yield, geo_only)
@@ -1524,14 +2082,14 @@ end
 
 local cos_, sin_, pi_ = math.cos, math.sin, math.pi
 
-local function v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, bone, ptb, ptb_id, hastan, rem_counts)
+local function v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, bone, ptb, ptb_id, hastan, rem_counts, cap_on, posq)
     local key = b .. ":" .. m .. ":" .. slot .. ":" .. bone
     local bk = buckets[key]
     if not bk then
         bk = {
             key = key, b = b, m = m, slot = slot, bone = bone, ptb = ptb, ptb_id = ptb_id,
             hastan = hastan, chunks = {}, area = 0, gis = {}, rem = rem_counts[key] or 1,
-            S = {}, slen = 0, nv = 0,
+            S = {}, slen = 0, nv = 0, posq = posq, cap = cap_on and {} or nil,
             BX = {}, BY = {}, BZ = {}, BNX = {}, BNY = {}, BNZ = {}, BU = {}, BV = {},
         }
         buckets[key] = bk
@@ -1557,7 +2115,7 @@ local function v9_touch_bucket_done(buckets, bk, gi, area, groups_by_gi, yield)
 end
 
 function V9.expand_into_buckets(buckets, groups_out, groups_by_gi, rem_counts, V,
-                                b, m, slot, bone, ptb, ptb_id, hastan_ov, ox, oy, oz, gi_base, yield)
+                                b, m, slot, bone, ptb, ptb_id, hastan_ov, ox, oy, oz, gi_base, yield, cap_on, posq)
     if not V or V.nT <= 0 then return end
     local nV, nT = V.nV, V.nT
     local hastan = (hastan_ov ~= nil) and hastan_ov or (band(V.flags, 1) ~= 0)
@@ -1573,7 +2131,7 @@ function V9.expand_into_buckets(buckets, groups_out, groups_by_gi, rem_counts, V
     local VU, VV = V.VU, V.VV
     local VTX, VTY, VTZ, VTW = V.VTX, V.VTY, V.VTZ, V.VTW
 
-    local bk0 = v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, bone, ptb, ptb_id, hastan, rem_counts)
+    local bk0 = v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, bone, ptb, ptb_id, hastan, rem_counts, cap_on, posq)
     V9.batch_append(bk0, nT, nV, V.VC0, V.VC1, V.VC2, VX, VY, VZ, VNX, VNY, VNZ, VU, VV, VTX, VTY, VTZ, VTW, hastan, false, yield)
     v9_touch_bucket_done(buckets, bk0, gi_base, V.area, groups_by_gi, yield)
 
@@ -1614,7 +2172,7 @@ function V9.expand_into_buckets(buckets, groups_out, groups_by_gi, rem_counts, V
         local rb = ext.m_rb or bone
         local mptb = ext.m_ptb or ptb
         local mptb_id = (ext.m_ptb ~= nil) and ext.m_ptb_id or ptb_id
-        local bkM = v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, rb, mptb, mptb_id, hastan, rem_counts)
+        local bkM = v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, rb, mptb, mptb_id, hastan, rem_counts, cap_on, posq)
         V9.batch_append(bkM, nT, nV, V.VC0, V.VC1, V.VC2, MX, MY, MZ, MNX, MNY, MNZ, MU, MV, MTX, MTY, MTZ, MTW, hastan, true, yield)
         v9_touch_bucket_done(buckets, bkM, gi_base and (gi_base + 1), V.area, groups_by_gi, yield)
     elseif ikind == 2 then
@@ -1671,9 +2229,10 @@ function V9.expand_into_buckets(buckets, groups_out, groups_by_gi, rem_counts, V
                     if hastan then RTX[i], RTY[i], RTZ[i] = ca * tx - sa * ty, sa * tx + ca * ty, tz end
                 end
             end
-            local bkR = v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, bone, ptb, ptb_id, hastan, rem_counts)
+            local bkR = v9_get_bucket(buckets, groups_out, groups_by_gi, b, m, slot, bone, ptb, ptb_id, hastan, rem_counts, cap_on, posq)
             V9.batch_append(bkR, nT, nV, V.VC0, V.VC1, V.VC2, RX, RY, RZ, RNX, RNY, RNZ, RU, RV, RTX, RTY, RTZ, VTW, hastan, false, yield)
             v9_touch_bucket_done(buckets, bkR, gi_base and (gi_base + step), V.area, groups_by_gi, yield)
+            if yield then yield() end
         end
     end
 end
@@ -1731,8 +2290,9 @@ function V9.parse_main_header(blob)
     return out, pos
 end
 
-function V9.resolve_mats(raw_mats)
+function V9.resolve_mats(raw_mats, yield)
     local mats = {}
+    local k = 0
     for i, name in pairs(raw_mats) do
         if string.find(name, "|", 1, true) then
             local first
@@ -1745,21 +2305,25 @@ function V9.resolve_mats(raw_mats)
         else
             mats[i] = Material(name)
         end
+        k = k + 1
+        if yield and band(k, 3) == 0 then yield() end
     end
     return mats
 end
 
 function V9.finalize_info(info, min_nbp)
     local nbp, used = min_nbp or 0, {}
-    local single_bone = true
+    local single_bone, first_bone = true, nil
     for _, g in ipairs(info.groups) do
         if g.b ~= ALWAYS_BP and g.b + 1 > nbp then nbp = g.b + 1 end
-        if g.bone ~= 0 then single_bone = false end
+        if first_bone == nil then first_bone = g.bone
+        elseif g.bone ~= first_bone then single_bone = false end
         for _, row in pairs(info.skins) do used[row[g.slot] or g.slot] = true end
         used[g.slot] = true
     end
     info.nbodyparts = nbp
     info.single_bone = single_bone
+    info.root_bone = first_bone or 0
     info.used_tex = {}
     for tex in pairs(used) do info.used_tex[#info.used_tex + 1] = tex end
     table.sort(info.used_tex)
@@ -1767,7 +2331,7 @@ function V9.finalize_info(info, min_nbp)
 end
 
 function V9.build_section(groups_out, groups_by_gi, gi_cursor, refs, metas, streams, blob, pos_q,
-                          local_defs, ext_defs, yield, assign_gi)
+                          local_defs, ext_defs, yield, assign_gi, cap_on)
     -- Pre-count sub-pieces per (b, m, slot, bone) bucket so each bucket flushes immediately when complete!
     local rem_counts = {}
     local ref_gis, meta_gis = {}, {}
@@ -1829,8 +2393,9 @@ function V9.build_section(groups_out, groups_by_gi, gi_cursor, refs, metas, stre
         if V and V.nT > 0 then
             V9.expand_into_buckets(buckets, groups_out, groups_by_gi, rem_counts, V,
                                    rf.b, rf.m, rf.slot, rf.bone, rf.ptb, rf.ptb_id,
-                                   band(rf.flags, 1) ~= 0, rf.dx, rf.dy, rf.dz, ref_gis[i], yield)
+                                   band(rf.flags, 1) ~= 0, rf.dx, rf.dy, rf.dz, ref_gis[i], yield, cap_on, pos_q)
         end
+        if yield then yield() end
     end
 
     local cur = { op = 0, ex = 0, p = 0, f = 0, uf = 0, nb = 0, ub = 0 }
@@ -1840,8 +2405,9 @@ function V9.build_section(groups_out, groups_by_gi, gi_cursor, refs, metas, stre
         if V.nT > 0 then
             V9.expand_into_buckets(buckets, groups_out, groups_by_gi, rem_counts, V,
                                    g.b, g.m, g.slot, g.bone, g.ptb, g.ptb_id,
-                                   nil, 0, 0, 0, meta_gis[i], yield)
+                                   nil, 0, 0, 0, meta_gis[i], yield, cap_on, pos_q)
         end
+        if yield then yield() end
     end
 
     -- Safety flush any remaining buckets
@@ -1859,7 +2425,7 @@ function V9.load_local_defs(st, raw, def_off, yield)
         cached.last_use = RealTime()
         return cached.defs
     end
-    local def_blob = V9.read_parts(raw, def_off, st.path)
+    local def_blob = V9.read_parts(raw, def_off, st.path, yield)
     if #def_blob == 0 then return nil end
     local defs = V9.decode_def_blob(def_blob, yield, false)
     v9_cache_defs(st.path, defs)
@@ -1867,35 +2433,59 @@ function V9.load_local_defs(st, raw, def_off, yield)
 end
 
 function V9.build_lod1(st, yield)
+    local c_info, c_nbp = GMC.try_load(st, "l1", nil, yield)
+    if c_info then
+        V9.finalize_info(c_info, st.nbodyparts or c_nbp)
+        st.lod1_info = c_info
+        st.lod1_ready = true
+        return
+    end
     local raw = file.Read(st.path, "GAME")
     local ver = raw and stream_version(raw)
     if ver ~= 10 then st.lod1_failed = true; return end
+    if not st.fsize or st.fsize == 0 then st.fsize = #raw; st.gmc_h1 = nil end
+    if not st.hdr23 or st.hdr23 == "" then st.hdr23 = sub(raw, 1, 23); st.gmc_h1 = nil end
     local def_off, main_off, alt_off, lod1_off, nbp = V9.read_v10_offsets(raw)
     st.ver, st.def_off, st.main_off, st.alt_off, st.lod1_off, st.nbodyparts = ver, def_off, main_off, alt_off, lod1_off, nbp
     st.has_alt = alt_off > 0
     st.has_lod1 = lod1_off > 0
     if lod1_off == 0 then st.lod1_failed = true; return end
-    local blob = V9.read_parts(raw, lod1_off + 1, st.path)
+    local blob = V9.read_parts(raw, lod1_off + 1, st.path, yield)
     raw = nil
     yield()
     local info, spos = V9.parse_main_header(blob)
     local streams = V9.read_chunk_streams(blob, spos, info.metas, yield)
-    if not st.mats then st.mats = V9.resolve_mats(info.mats) end
+    if not st.mats then st.mats = V9.resolve_mats(info.mats, yield) end
+    local cap_on = GMC.enabled()
     V9.build_section(info.groups, info.groups_by_gi, 0, info.refs, info.metas, streams, blob, info.posq,
-                     nil, {}, yield, false)
+                     nil, {}, yield, false, cap_on)
     blob, streams, info.metas, info.refs = nil, nil, nil, nil
     V9.finalize_info(info, st.nbodyparts)
+    if cap_on then
+        if yield then yield() end
+        GMC.enqueue(st, "l1", info, info.groups, 0, 0)
+    end
     st.lod1_info = info
     st.lod1_ready = true
 end
 
 function V9.build_alt(st, yield)
     if not st.has_alt or st.alt_ready or not st.info then return end
+    local info = st.info
+    local c_info, _c_nbp, _gm, c_ga = GMC.try_load(st, "a", info, yield)
+    if c_info then
+        st.gi_after_alt = c_ga
+        V9.finalize_info(info, st.nbodyparts)
+        st.alt_ready = true
+        return
+    end
     local raw = file.Read(st.path, "GAME")
     if not raw or stream_version(raw) ~= 10 then st.alt_failed = true; return end
+    if not st.fsize or st.fsize == 0 then st.fsize = #raw; st.gmc_h1 = nil end
+    if not st.hdr23 or st.hdr23 == "" then st.hdr23 = sub(raw, 1, 23); st.gmc_h1 = nil end
     local def_off, _main_off, alt_off = V9.read_v10_offsets(raw)
     if alt_off == 0 then st.alt_ready = true; return end
-    local blob = V9.read_parts(raw, alt_off + 1, st.path)
+    local blob = V9.read_parts(raw, alt_off + 1, st.path, yield)
     local ext_streams, refs, metas, spos = V9.parse_body_section(blob, 1)
     local need_local = false
     for i = 1, #refs do if refs[i].ext_idx < 0 then need_local = true break end end
@@ -1905,33 +2495,66 @@ function V9.build_alt(st, yield)
     local streams = V9.read_chunk_streams(blob, spos, metas, yield)
     local ext_defs = {}
     for ei, epath in pairs(ext_streams) do ext_defs[ei] = V9.load_ext_defs(epath, yield, false) end
-    local info = st.info
+    local n_before = #info.groups
+    local cap_on = GMC.enabled()
     st.gi_after_alt = V9.build_section(info.groups, info.groups_by_gi, st.gi_after_main or 0,
-                                       refs, metas, streams, blob, info.posq, local_defs, ext_defs, yield, true)
+                                       refs, metas, streams, blob, info.posq, local_defs, ext_defs, yield, true, cap_on)
     blob, streams = nil, nil
     V9.finalize_info(info, st.nbodyparts)
+    if cap_on then
+        if yield then yield() end
+        local added = {}
+        for i = n_before + 1, #info.groups do added[#added + 1] = info.groups[i] end
+        GMC.enqueue(st, "a", info, added, st.gi_after_main or 0, st.gi_after_alt or 0)
+    end
     st.alt_ready = true
 end
 
-function V9.build(st, raw, ver, include_alt, yield)
+function V9.build(st, raw, ver, include_alt, yield, tried_cache)
     local def_blob, blob, alt_blob = "", "", ""
     if ver == 10 then
         local def_off, main_off, alt_off, lod1_off, nbp = V9.read_v10_offsets(raw)
         st.ver, st.def_off, st.main_off, st.alt_off, st.lod1_off, st.nbodyparts = ver, def_off, main_off, alt_off, lod1_off, nbp
         st.has_alt = alt_off > 0
         st.has_lod1 = lod1_off > 0
-        blob = V9.read_parts(raw, main_off + 1, st.path)
+        if not tried_cache then
+            local sec = (include_alt and st.has_alt) and "l0a" or "l0"
+            local c_info, c_nbp, c_gm, c_ga = GMC.try_load(st, sec, nil, yield)
+            if c_info then
+                st.gi_after_main = c_gm
+                if include_alt or not st.has_alt then
+                    st.gi_after_alt = c_ga
+                    st.alt_ready = true
+                end
+                V9.finalize_info(c_info, st.nbodyparts or c_nbp)
+                st.info = c_info
+                st.ready = true
+                return
+            end
+        end
+        blob = V9.read_parts(raw, main_off + 1, st.path, yield)
         if include_alt and alt_off > 0 then
-            alt_blob = V9.read_parts(raw, alt_off + 1, st.path)
+            alt_blob = V9.read_parts(raw, alt_off + 1, st.path, yield)
         end
         if def_off > 0 and not G.def_cache[st.path] then
-            def_blob = V9.read_parts(raw, def_off + 1, st.path)
+            def_blob = V9.read_parts(raw, def_off + 1, st.path, yield)
         end
     else
-        local pos
-        def_blob, pos = V9.read_parts(raw, 6, st.path)
-        blob = V9.read_parts(raw, pos, st.path)
         st.has_alt, st.has_lod1 = false, false
+        if not tried_cache then
+            local c_info, c_nbp, c_gm = GMC.try_load(st, "l0", nil, yield)
+            if c_info then
+                st.gi_after_main = c_gm
+                st.alt_ready = true
+                V9.finalize_info(c_info, st.nbodyparts or c_nbp)
+                st.info = c_info
+                st.ready = true
+                return
+            end
+        end
+        local pos
+        def_blob, pos = V9.read_parts(raw, 6, st.path, yield)
+        blob = V9.read_parts(raw, pos, st.path, yield)
     end
     raw = nil
     yield()
@@ -1949,14 +2572,15 @@ function V9.build(st, raw, ver, include_alt, yield)
 
     local info, spos = V9.parse_main_header(blob)
     local streams = V9.read_chunk_streams(blob, spos, info.metas, yield)
-    local mats = st.mats or V9.resolve_mats(info.mats)
+    local mats = st.mats or V9.resolve_mats(info.mats, yield)
 
     local ext_defs = {}
     for ei, epath in pairs(info.ext_streams) do
         ext_defs[ei] = V9.load_ext_defs(epath, yield, false)
     end
+    local cap_on = GMC.enabled()
     local gi_cur = V9.build_section(info.groups, info.groups_by_gi, 0, info.refs, info.metas, streams, blob, info.posq,
-                                    local_defs, ext_defs, yield, true)
+                                    local_defs, ext_defs, yield, true, cap_on)
     st.gi_after_main = gi_cur
     blob, streams, info.metas, info.refs = nil, nil, nil, nil
 
@@ -1966,7 +2590,7 @@ function V9.build(st, raw, ver, include_alt, yield)
         local ext_defs_a = {}
         for ei, epath in pairs(ext_a) do ext_defs_a[ei] = V9.load_ext_defs(epath, yield, false) end
         st.gi_after_alt = V9.build_section(info.groups, info.groups_by_gi, gi_cur, refs_a, metas_a, streams_a, alt_blob,
-                                           info.posq, local_defs, ext_defs_a, yield, true)
+                                           info.posq, local_defs, ext_defs_a, yield, true, cap_on)
         alt_blob, streams_a = nil, nil
         st.alt_ready = true
     elseif not st.has_alt then
@@ -1976,14 +2600,38 @@ function V9.build(st, raw, ver, include_alt, yield)
     V9.finalize_info(info, st.nbodyparts)
     st.info = info
     st.mats = mats
+    if cap_on then
+        if yield then yield() end
+        local sec = (include_alt and st.has_alt) and "l0a" or "l0"
+        GMC.enqueue(st, sec, info, info.groups, st.gi_after_main or 0, st.gi_after_alt or 0)
+    end
     st.ready = true
 end
 
 local function build(st, yield, include_alt)
+    local tried_cache = false
+    if (st.ver == 9 or st.ver == 10) and st.hdr23 and st.hdr23 ~= "" then
+        tried_cache = true
+        local sec = (st.ver == 10 and include_alt and st.has_alt) and "l0a" or "l0"
+        local c_info, c_nbp, c_gm, c_ga = GMC.try_load(st, sec, nil, yield)
+        if c_info then
+            st.gi_after_main = c_gm
+            if st.ver == 9 or include_alt or not st.has_alt then
+                st.gi_after_alt = c_ga
+                st.alt_ready = true
+            end
+            V9.finalize_info(c_info, st.nbodyparts or c_nbp)
+            st.info = c_info
+            st.ready = true
+            return
+        end
+    end
     local raw = file.Read(st.path, "GAME")
     local ver = stream_version(raw)
     if not ver then error("missing or bad stream " .. tostring(st.path)) end
-    if ver == 9 or ver == 10 then return V9.build(st, raw, ver, include_alt, yield) end
+    if not st.fsize or st.fsize == 0 then st.fsize = #raw; st.gmc_h1 = nil end
+    if not st.hdr23 or st.hdr23 == "" then st.hdr23 = sub(raw, 1, 23); st.gmc_h1 = nil end
+    if ver == 9 or ver == 10 then return V9.build(st, raw, ver, include_alt, yield, tried_cache) end
     local blob = stream_blob(raw, ver, st.path)
     raw = nil
     yield()
@@ -2177,17 +2825,22 @@ G.states = states
 
 local function ensure_meta(st)
     if st.ver ~= nil then return end
-    local raw_hdr
+    local raw_hdr, fsz
     if file.Open then
         local fh = file.Open(st.path, "rb", "GAME")
         if fh then
             raw_hdr = fh:Read(23)
+            fsz = fh.Size and fh:Size() or nil
             fh:Close()
         end
     end
     if not raw_hdr then
         raw_hdr = file.Read(st.path, "GAME")
+        if raw_hdr then fsz = #raw_hdr end
     end
+    if not fsz and file.Size then fsz = file.Size(st.path, "GAME") end
+    st.fsize = fsz or 0
+    st.hdr23 = raw_hdr and sub(raw_hdr, 1, 23) or ""
     local ver = raw_hdr and stream_version(raw_hdr)
     if not ver then
         st.ver = 0
@@ -2242,19 +2895,20 @@ function G.ReadyLOD0(mdl)
     return st and (st.ready or st.failed) or false
 end
 
-local function make_yielder()
-    local t0 = SysTime()
-    local budget = cv_budget:GetFloat() / 1000
-    return function()
-        if SysTime() - t0 > budget then coroutine.yield(); t0 = SysTime() end
-    end
+-- Single-slot aim-prioritized stream scheduler (at most 1 model steps per FrameNumber -> zero multi-car spikes!)
+local SCH = {
+    deadline = 0, req_t = 0, b_score = math.huge, u_score = math.huge,
+    frame = -1, think_seen = false, vm_frame = -1,
+}
+local function check_yield()
+    if SysTime() >= SCH.deadline then coroutine.yield() end
 end
 
 local function step_lod1(st)
     if st.lod1_failed or st.lod1_ready then return end
     st.last_draw = RealTime()
     if not st.lod1_co then
-        st.lod1_co = coroutine.create(function() V9.build_lod1(st, make_yielder()) end)
+        st.lod1_co = coroutine.create(function() V9.build_lod1(st, check_yield) end)
     end
     local ok, err = coroutine.resume(st.lod1_co)
     if not ok then
@@ -2263,7 +2917,7 @@ local function step_lod1(st)
         ErrorNoHalt("[gmo_stream] lod1 " .. tostring(err) .. "\n")
     elseif st.lod1_ready or st.lod1_failed or coroutine.status(st.lod1_co) == "dead" then
         st.lod1_co = nil
-        if collectgarbage then collectgarbage("step", 150) end
+        if collectgarbage then collectgarbage("step", 16) end
     end
 end
 
@@ -2271,7 +2925,7 @@ local function step(st, include_alt)
     if st.failed or st.ready then return end
     st.last_draw = RealTime()
     if not st.co then
-        st.co = coroutine.create(function() build(st, make_yielder(), include_alt) end)
+        st.co = coroutine.create(function() build(st, check_yield, include_alt) end)
     end
     local ok, err = coroutine.resume(st.co)
     if not ok then
@@ -2280,7 +2934,7 @@ local function step(st, include_alt)
         ErrorNoHalt("[gmo_stream] " .. tostring(err) .. "\n")
     elseif st.ready or st.failed or coroutine.status(st.co) == "dead" then
         st.co = nil
-        if collectgarbage then collectgarbage("step", 200) end
+        if collectgarbage then collectgarbage("step", 16) end
     end
 end
 
@@ -2288,7 +2942,7 @@ local function step_alt(st)
     if st.alt_failed or st.alt_ready or not st.has_alt or not st.ready then return end
     st.last_draw = RealTime()
     if not st.alt_co then
-        st.alt_co = coroutine.create(function() V9.build_alt(st, make_yielder()) end)
+        st.alt_co = coroutine.create(function() V9.build_alt(st, check_yield) end)
     end
     local ok, err = coroutine.resume(st.alt_co)
     if not ok then
@@ -2297,7 +2951,73 @@ local function step_alt(st)
         ErrorNoHalt("[gmo_stream] alt " .. tostring(err) .. "\n")
     elseif st.alt_ready or st.alt_failed or coroutine.status(st.alt_co) == "dead" then
         st.alt_co = nil
-        if collectgarbage then collectgarbage("step", 150) end
+        if collectgarbage then collectgarbage("step", 16) end
+    end
+end
+
+function SCH.submit(st, kind, score, inc_alt)
+    if st == SCH.a_st and kind == SCH.a_kind then
+        SCH.req_t = RealTime()
+        return
+    end
+    if kind == "lod1" or kind == "lod0_boot" then
+        if score < SCH.b_score then
+            SCH.b_st, SCH.b_kind, SCH.b_alt, SCH.b_score = st, kind, inc_alt or false, score
+        end
+    else
+        if score < SCH.u_score then
+            SCH.u_st, SCH.u_kind, SCH.u_alt, SCH.u_score = st, kind, inc_alt or false, score
+        end
+    end
+end
+
+function SCH.active_done()
+    local st, k = SCH.a_st, SCH.a_kind
+    if not st then return true end
+    if k == "lod1" then return st.lod1_ready or st.lod1_failed end
+    if k == "alt" then return st.alt_ready or st.alt_failed end
+    return st.ready or st.failed
+end
+
+function SCH.tick(fn)
+    if SCH.frame == fn then return end
+    SCH.frame = fn
+    local now = RealTime()
+    if SCH.a_st then
+        if SCH.active_done() then
+            SCH.a_st, SCH.a_kind = nil, nil
+        elseif (SCH.a_kind == "lod0" or SCH.a_kind == "alt") and (now - SCH.req_t) > 1.5
+               and (SCH.b_st ~= nil or SCH.u_st ~= nil) then
+            if SCH.a_kind == "lod0" then SCH.a_st.co = nil else SCH.a_st.alt_co = nil end
+            SCH.a_st, SCH.a_kind = nil, nil
+        end
+    end
+    if not SCH.a_st then
+        if SCH.b_st then
+            SCH.a_st, SCH.a_kind, SCH.a_alt, SCH.req_t = SCH.b_st, SCH.b_kind, SCH.b_alt, now
+        elseif SCH.u_st then
+            SCH.a_st, SCH.a_kind, SCH.a_alt, SCH.req_t = SCH.u_st, SCH.u_kind, SCH.u_alt, now
+        end
+    end
+    SCH.b_st, SCH.b_score = nil, math.huge
+    SCH.u_st, SCH.u_score = nil, math.huge
+    if SCH.a_st then
+        local ms = (SCH.a_kind == "lod1" or SCH.a_kind == "lod0_boot") and cv_budget:GetFloat() or cv_upgrade_ms:GetFloat()
+        if ms < 0.25 then ms = 0.25 end
+        SCH.deadline = SysTime() + ms * 0.001
+        if SCH.a_kind == "lod1" then
+            step_lod1(SCH.a_st)
+        elseif SCH.a_kind == "alt" then
+            step_alt(SCH.a_st)
+        else
+            step(SCH.a_st, SCH.a_alt)
+        end
+        if SCH.active_done() then
+            SCH.a_st, SCH.a_kind = nil, nil
+        end
+    elseif #GMC.q > 0 and now >= GMC.next_w then
+        GMC.next_w = now + 0.15
+        GMC.flush_one()
     end
 end
 
@@ -2328,6 +3048,62 @@ end
 local STUDIO_TRANSPARENCY = 0x80000000
 local SHADOW_FLAGS = 0x40000000 + 0x08000000   -- STUDIO_SHADOWDEPTHTEXTURE, STUDIO_SSAODEPTHTEXTURE
 
+-- Interior/dashboard/wheel pose parameter substrings that do NOT require multi-bone LOD0 beyond 550u
+local INTERIOR_POSES = {
+    "steer", "gauge", "tacho", "speedo", "fuel", "temp", "oil", "alt", "volt", "turbo", "amp",
+    "gear", "pedal", "throttle", "brake", "clutch", "handbrake", "hour", "minute", "second",
+    "digital", "engine_spin", "wheel", "susp", "track", "head_", "aim_", "move_", "body_",
+}
+
+local function is_interior_pose(nm)
+    for i = 1, #INTERIOR_POSES do
+        if find(nm, INTERIOR_POSES[i], 1, true) then return true end
+    end
+    return false
+end
+
+local function init_ext_poses(ent, st)
+    local list, map = {}, {}
+    if ent.GetNumPoseParameters and ent.GetPoseParameterName and ent.GetPoseParameterRange then
+        local n = ent:GetNumPoseParameters() or 0
+        for i = 0, n - 1 do
+            local nm = string.lower(ent:GetPoseParameterName(i) or "")
+            if nm ~= "" and not is_interior_pose(nm) then
+                local lo, hi = ent:GetPoseParameterRange(i)
+                lo, hi = lo or 0, hi or 1
+                local def = 0
+                if lo < 0 and hi > 0 then def = -lo / (hi - lo)
+                elseif hi <= 0 then def = 1 end
+                list[#list + 1] = { id = i, def = def }
+                map[nm] = def
+            end
+        end
+    end
+    st.ext_poses = list
+    st.ext_pose_map = map
+end
+
+local function check_ext_anim(ent, st, cache)
+    if cache.ext_manip then return true end
+    if ent.GetSequence and ent.GetPlaybackRate then
+        local seq = ent:GetSequence() or 0
+        if seq > 0 and (ent:GetPlaybackRate() or 0) > 0 then return true end
+    end
+    local eps = st.ext_poses
+    if eps == nil then
+        init_ext_poses(ent, st)
+        eps = st.ext_poses
+    end
+    if #eps > 0 and ent.GetPoseParameter then
+        for i = 1, #eps do
+            local ep = eps[i]
+            local v = ent:GetPoseParameter(ep.id)
+            if v and abs_(v - ep.def) > 0.02 then return true end
+        end
+    end
+    return false
+end
+
 -- Zero-allocation entity state change detector (replaces per-check string concatenation)
 local function state_changed(ent, st, info, cache)
     local skin = ent:GetSkin() or 0
@@ -2350,6 +3126,9 @@ local function state_changed(ent, st, info, cache)
         end
     end
     cache.all_m0 = all_m0
+    if st.has_lod1 then
+        cache.ext_anim = check_ext_anim(ent, st, cache)
+    end
     local sub = cache.sub
     local ut = info.used_tex
     for i = 1, #ut do
@@ -2436,10 +3215,20 @@ do
     end
 end
 
+-- Per-frame cached values & engine function refs (computed ONCE per FrameNumber instead of per entity!)
+local FR = {
+    num = -1, en = true, far2 = 2400 * 2400, lod1_in2 = 0, lod1_out2 = 0, lod1_on = false,
+    probe = true, probe_share = true, eye_ang = EyeAngles,
+    has_eye = false, eyex = 0, eyey = 0, eyez = 0,
+    has_fwd = false, fwdx = 1, fwdy = 0, fwdz = 0,
+    has_flash = false, flash_plys = {}, flash_n = 0, flash_next = -1,
+    stagger = 0, water_rt = setmetatable({}, { __mode = "k" }),
+}
+
 local function draw_list(ent, list, bms)
     local ovr = G.ov_MaterialOverride or G.ov_ModelMaterialOverride
     local ovi = G.ov_index
-    local push, pop, setmat = cam and cam.PushModelMatrix, cam and cam.PopModelMatrix, render.SetMaterial
+    local push, pop, setmat, updref = FR.push, FR.pop, FR.setmat, FR.upd_ref
     local last_m
     for bi = 1, #list do
         local byb = list[bi]
@@ -2456,7 +3245,7 @@ local function draw_list(ent, list, bms)
             for ii = 1, #items do
                 local it = items[ii]
                 local m = (ovi and ovi[it.tex]) or ovr or it.mat
-                if it.refract and m == it.mat then render.UpdateRefractTexture(); last_m = nil end
+                if it.refract and m == it.mat then updref(); last_m = nil end
                 if m ~= last_m then setmat(m); last_m = m end
                 local ch = it.chunks
                 for k = 1, #ch do ch[k]:Draw() end
@@ -2481,41 +3270,55 @@ end
 local cv_probe = CreateClientConVar("gmo_stream_probe", "1", true, false, "Light the streamed geometry through a single-mesh probe")
 local cv_probe_share = CreateClientConVar("gmo_stream_probe_share", "1", true, false, "Reuse parent vehicle light probe for attached child streamed entities")
 
--- Per-frame cached values (computed ONCE per FrameNumber instead of per entity!)
-local f_num = -1
-local f_en, f_far2, f_lod1_in2, f_lod1_out2, f_lod1_on = true, 2400 * 2400, 0, 0, false
-local f_probe, f_probe_share = true, true
-local f_has_eye, f_eyex, f_eyey, f_eyez = false, 0, 0, 0
-local f_has_flash = false
-local f_flash_plys = {}
-local f_flash_n = 0
-
 local function update_frame(fn)
-    f_num = fn
-    f_en = cv_enable:GetBool()
+    FR.num = fn
+    FR.en = cv_enable:GetBool()
     local far = cv_far:GetFloat()
-    f_far2 = far * far
+    FR.far2 = far * far
     local l1 = cv_lod1:GetFloat()
-    f_lod1_on = l1 > 0
-    if f_lod1_on then
+    FR.lod1_on = l1 > 0
+    if FR.lod1_on then
         local li, lo = l1 * 0.95, l1 * 1.05
-        f_lod1_in2, f_lod1_out2 = li * li, lo * lo
+        FR.lod1_in2, FR.lod1_out2 = li * li, lo * lo
     end
-    f_probe = cv_probe:GetBool()
-    f_probe_share = cv_probe_share:GetBool()
+    FR.probe = cv_probe:GetBool()
+    FR.probe_share = cv_probe_share:GetBool()
+    FR.push = cam and cam.PushModelMatrix
+    FR.pop = cam and cam.PopModelMatrix
+    FR.setmat = render.SetMaterial
+    FR.get_rt = render.GetRenderTarget
+    FR.upd_ref = render.UpdateRefractTexture
+    FR.ov_col = render.OverrideColorWriteEnable
+    FR.ov_alp = render.OverrideAlphaWriteEnable
+    FR.ov_dep = render.OverrideDepthEnable
     if EyePos then
         local ep = EyePos()
         if ep and ep.Unpack then
-            f_eyex, f_eyey, f_eyez = ep:Unpack()
-            f_has_eye = true
+            FR.eyex, FR.eyey, FR.eyez = ep:Unpack()
+            FR.has_eye = true
         elseif ep and ep.x then
-            f_eyex, f_eyey, f_eyez = ep.x, ep.y, ep.z
-            f_has_eye = true
+            FR.eyex, FR.eyey, FR.eyez = ep.x, ep.y, ep.z
+            FR.has_eye = true
         else
-            f_has_eye = false
+            FR.has_eye = false
         end
     else
-        f_has_eye = false
+        FR.has_eye = false
+    end
+    if FR.eye_ang then
+        local ea = FR.eye_ang()
+        local fwd = ea and ea.Forward and ea:Forward()
+        if fwd and fwd.Unpack then
+            FR.fwdx, FR.fwdy, FR.fwdz = fwd:Unpack()
+            FR.has_fwd = true
+        elseif fwd and fwd.x then
+            FR.fwdx, FR.fwdy, FR.fwdz = fwd.x, fwd.y, fwd.z
+            FR.has_fwd = true
+        else
+            FR.has_fwd = false
+        end
+    else
+        FR.has_fwd = false
     end
     local has_pt = false
     for pt in pairs(projected) do
@@ -2528,23 +3331,27 @@ local function update_frame(fn)
             projected[pt] = nil
         end
     end
-    f_flash_n = 0
-    if player and player.GetAll then
-        local plys = player.GetAll()
-        for i = 1, #plys do
-            local ply = plys[i]
-            if ply:FlashlightIsOn() then
-                f_flash_n = f_flash_n + 1
-                f_flash_plys[f_flash_n] = ply
+    if fn >= FR.flash_next or FR.flash_next - fn > 16 then
+        FR.flash_next = fn + 8
+        local n, fp = 0, FR.flash_plys
+        if player and player.GetAll then
+            local plys = player.GetAll()
+            for i = 1, #plys do
+                local ply = plys[i]
+                if ply:FlashlightIsOn() then
+                    n = n + 1
+                    fp[n] = ply
+                end
             end
         end
+        FR.flash_n = n
     end
-    f_has_flash = has_pt or (f_flash_n > 0)
+    FR.has_flash = has_pt or (FR.flash_n > 0)
 end
 
 local deg, acos, asin, min, max = math.deg, math.acos, math.asin, math.min, math.max
 local function lit_by_flashlight(ent)
-    if not f_has_flash then return false end
+    if not FR.has_flash then return false end
     local c = ent:WorldSpaceCenter()
     local r = ent:BoundingRadius()
     for pt in pairs(projected) do
@@ -2562,8 +3369,9 @@ local function lit_by_flashlight(ent)
             projected[pt] = nil
         end
     end
-    for i = 1, f_flash_n do
-        local ply = f_flash_plys[i]
+    local fp = FR.flash_plys
+    for i = 1, FR.flash_n do
+        local ply = fp[i]
         if ply:EyePos():DistToSqr(c) < (1100 + r) ^ 2 then return true end
     end
     return false
@@ -2587,7 +3395,7 @@ local function get_probe(ent)
     if not probe_ok then return nil, nil end
     -- Child streamed entities (e.g. LVS wheels via GetBase() or parented parts via GetParent())
     -- reuse their parent vehicle's probe when nearby (<= 160u): eliminates 4 extra ClientsideModels/car!
-    if f_probe_share then
+    if FR.probe_share then
         local host = ent.GetParent and ent:GetParent()
         if not (IsValid and IsValid(host) and host ~= ent and (IsValid(host.gmo_probe) or (host.GetModel and lookup(host:GetModel())))) then
             host = ent.GetBase and ent:GetBase()
@@ -2630,36 +3438,100 @@ local function get_probe(ent)
 end
 
 -- is_vm: a view model drawn from its RenderOverride: never fall back to DrawModel there
-local function draw_stream(ent, flags, st, is_vm, use_lod1)
+local function draw_stream(ent, flags, st, is_vm, use_lod1, ex, ey, ez)
     if flags and band(flags, SHADOW_FLAGS) ~= 0 then
         if is_vm then return end
         return ORIG(ent, flags)
     end
     local only_tr = flags and band(flags, STUDIO_TRANSPARENCY) ~= 0
     local fn = FrameNumber()
-    if fn ~= f_num then update_frame(fn) end
+    if fn ~= FR.num then update_frame(fn) end
     local info = (use_lod1 and st.lod1_info) or st.info
     local cache = ent.gmo_cache
     if not cache or cache.st ~= st then
-        cache = { st = st, next_check = 0, bg = {}, sub = {}, fb = { frame = -1, m = {} }, all_m0 = true }
+        FR.stagger = (FR.stagger + 1) % 32
+        cache = {
+            st = st, next_check = 0, probe_next = 0, stagger = FR.stagger,
+            bg = {}, sub = {}, pp = {},
+            fb = { frame = -1, m = {}, valid = false, reval = 0 },
+            all_m0 = true, ext_anim = false, ext_manip = false,
+        }
         ent.gmo_cache = cache
     end
-    -- bodygroups/skin/(sub)materials: zero-alloc check every 16 frames (immediate on setters / info swap / alt load)
+    -- bodygroups/skin/(sub)materials: zero-alloc staggered check every 32 frames (immediate on setters / info swap / alt load)
     if fn >= cache.next_check or cache.info ~= info or cache.alt_gen ~= info.alt_gen then
-        cache.next_check = fn + 16
+        cache.next_check = fn + 32 + cache.stagger
         if state_changed(ent, st, info, cache) or not cache.lists then
             cache.lists = build_lists(ent, st, info)
+            cache.fb.valid = false
         end
     end
-    -- Lazy m>0 bodygroup trigger: decode alt_parts only when an entity actually uses m>0!
+    -- Lazy m>0 bodygroup trigger: route through single-slot scheduler so alt never spikes or re-enters
     if not cache.all_m0 and st.ready and st.has_alt and not st.alt_ready and not st.alt_failed then
-        step_alt(st)
+        SCH.submit(st, "alt", 0, false)
+        if not SCH.think_seen then SCH.tick(fn) end
     end
     if only_tr and #cache.lists[true] == 0 then return end
-    -- Light probe priming (resolve & position probe BEFORE disabling color/depth writes so render state can never leak)
+
+    -- Stationary bone matrix cache: skip SetupBones() + GetBoneMatrix() + bm*ptb VMatrix allocs when entity hasn't moved/animated!
+    local fb = cache.fb
+    local bone_reused = false
+    local ent_ang
+    if fb.frame ~= fn then
+        local want_reuse = false
+        if not is_vm and fb.valid and fb.info == info and ent.gmo_bone_ov_frame ~= fn
+           and ex ~= nil and ent.GetAngles and fn < fb.reval then
+            if abs_(ex - fb.px) < 1e-3 and abs_(ey - fb.py) < 1e-3 and abs_(ez - fb.pz) < 1e-3 then
+                ent_ang = ent:GetAngles()
+                if ent_ang and ent_ang.Unpack then
+                    local ap, ay, ar = ent_ang:Unpack()
+                    if abs_(ap - fb.ap) < 1e-3 and abs_(ay - fb.ay) < 1e-3 and abs_(ar - fb.ar) < 1e-3 then
+                        local seq = ent.GetSequence and ent:GetSequence() or 0
+                        local cyc = ent.GetCycle and ent:GetCycle() or 0
+                        if seq == fb.seq and abs_(cyc - fb.cyc) < 1e-4 then
+                            want_reuse = true
+                        end
+                    end
+                end
+            end
+        end
+        fb.frame = fn
+        if want_reuse then
+            bone_reused = true
+        else
+            if ent.gmo_bone_ov_frame ~= fn then ent:SetupBones() end
+            local m = fb.m
+            for k in pairs(m) do m[k] = nil end
+            if not is_vm and ex ~= nil and ent.GetAngles then
+                ent_ang = ent_ang or ent:GetAngles()
+                if ent_ang and ent_ang.Unpack then
+                    fb.px, fb.py, fb.pz = ex, ey, ez
+                    fb.ap, fb.ay, fb.ar = ent_ang:Unpack()
+                    fb.seq = ent.GetSequence and ent:GetSequence() or 0
+                    fb.cyc = ent.GetCycle and ent:GetCycle() or 0
+                    fb.info = info
+                    fb.valid = (ent.gmo_bone_ov_frame ~= fn)
+                    fb.reval = fn + (info.single_bone and 60 or 24) + cache.stagger
+                else
+                    fb.valid = false
+                end
+            else
+                fb.valid = false
+            end
+        end
+    else
+        bone_reused = fb.valid
+    end
+
+    -- Light probe priming (cached probe lookup every 32 frames; skips LocalToWorld/SetPos when stationary!)
     local probe, host
-    if f_probe and info.illum and cache.lists.probe_mat then
-        probe, host = get_probe(ent)
+    if FR.probe and info.illum and cache.lists.probe_mat then
+        if fn >= cache.probe_next or not (cache.probe and IsValid and IsValid(cache.probe))
+           or (cache.probe_host and not (IsValid and IsValid(cache.probe_host))) then
+            cache.probe, cache.probe_host = get_probe(ent)
+            cache.probe_next = fn + 32 + cache.stagger
+        end
+        probe, host = cache.probe, cache.probe_host
     end
     if probe then
         if host then
@@ -2667,17 +3539,18 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1)
                 probe.gmo_mat = cache.lists.probe_mat
                 probe:SetMaterial(cache.lists.probe_mat)
             end
-            -- Shared parent probe: if parent already positioned it this frame, skip SetPos/SetAngles completely!
             if host.gmo_probe_frame ~= fn then
-                local hp = host:GetPos()
-                if hp and hp.Unpack then
-                    local x, y, z = hp:Unpack()
-                    if not probe.gmo_px or abs_(x - probe.gmo_px) + abs_(y - probe.gmo_py) + abs_(z - probe.gmo_pz) > 0.5 then
+                if not (bone_reused and probe.gmo_px) then
+                    local hp = host:GetPos()
+                    if hp and hp.Unpack then
+                        local x, y, z = hp:Unpack()
+                        if not probe.gmo_px or abs_(x - probe.gmo_px) + abs_(y - probe.gmo_py) + abs_(z - probe.gmo_pz) > 0.5 then
+                            probe:SetPos(hp)
+                            probe.gmo_px, probe.gmo_py, probe.gmo_pz = x, y, z
+                        end
+                    else
                         probe:SetPos(hp)
-                        probe.gmo_px, probe.gmo_py, probe.gmo_pz = x, y, z
                     end
-                else
-                    probe:SetPos(hp)
                 end
                 host.gmo_probe_frame = fn
             end
@@ -2687,34 +3560,37 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1)
                 probe:SetMaterial(cache.lists.probe_mat)
             end
             if ent.gmo_probe_frame ~= fn then
-                local wp = ent:LocalToWorld(info.illum)
-                if wp and wp.Unpack then
-                    local x, y, z = wp:Unpack()
-                    if not probe.gmo_px or abs_(x - probe.gmo_px) + abs_(y - probe.gmo_py) + abs_(z - probe.gmo_pz) > 0.5 then
+                if not (bone_reused and probe.gmo_px) then
+                    local wp = ent:LocalToWorld(info.illum)
+                    if wp and wp.Unpack then
+                        local x, y, z = wp:Unpack()
+                        if not probe.gmo_px or abs_(x - probe.gmo_px) + abs_(y - probe.gmo_py) + abs_(z - probe.gmo_pz) > 0.5 then
+                            probe:SetPos(wp)
+                            probe.gmo_px, probe.gmo_py, probe.gmo_pz = x, y, z
+                        end
+                    else
                         probe:SetPos(wp)
-                        probe.gmo_px, probe.gmo_py, probe.gmo_pz = x, y, z
                     end
-                else
-                    probe:SetPos(wp)
-                end
-                local ang = ent:GetAngles()
-                if ang and ang.Unpack then
-                    local p, y, r = ang:Unpack()
-                    if not probe.gmo_ap or abs_(p - probe.gmo_ap) + abs_(y - probe.gmo_ay) + abs_(r - probe.gmo_ar) > 1.0 then
+                    local ang = ent_ang or ent:GetAngles()
+                    if ang and ang.Unpack then
+                        local p, y, r = ang:Unpack()
+                        if not probe.gmo_ap or abs_(p - probe.gmo_ap) + abs_(y - probe.gmo_ay) + abs_(r - probe.gmo_ar) > 1.0 then
+                            probe:SetAngles(ang)
+                            probe.gmo_ap, probe.gmo_ay, probe.gmo_ar = p, y, r
+                        end
+                    else
                         probe:SetAngles(ang)
-                        probe.gmo_ap, probe.gmo_ay, probe.gmo_ar = p, y, r
                     end
-                else
-                    probe:SetAngles(ang)
                 end
                 ent.gmo_probe_frame = fn
             end
         end
     end
     if probe or not is_vm then
-        render.OverrideColorWriteEnable(true, false)
-        if render.OverrideAlphaWriteEnable then render.OverrideAlphaWriteEnable(true, false) end
-        render.OverrideDepthEnable(true, false)
+        local ovc, ova, ovd = FR.ov_col, FR.ov_alp, FR.ov_dep
+        ovc(true, false)
+        if ova then ova(true, false) end
+        ovd(true, false)
         G.priming = true
         if probe then
             probe:DrawModel()
@@ -2722,17 +3598,9 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1)
             ORIG(ent, flags)
         end
         G.priming = false
-        render.OverrideDepthEnable(false, false)
-        if render.OverrideAlphaWriteEnable then render.OverrideAlphaWriteEnable(false, false) end
-        render.OverrideColorWriteEnable(false, false)
-    end
-    -- bone matrices: once per entity and frame (reuses fb.m table in place for zero GC allocs!)
-    local fb = cache.fb
-    if fb.frame ~= fn then
-        if ent.gmo_bone_ov_frame ~= fn then ent:SetupBones() end
-        fb.frame = fn
-        local m = fb.m
-        for k in pairs(m) do m[k] = nil end
+        ovd(false, false)
+        if ova then ova(false, false) end
+        ovc(false, false)
     end
     local cr, cg, cb, ca = ent:GetColor4Part()
     local tinted = (cr ~= 255 or cg ~= 255 or cb ~= 255 or ca ~= 255)
@@ -2746,7 +3614,7 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1)
     if not only_tr then
         local list = cache.lists[false]
         draw_list(ent, list, fb.m)
-        if f_has_flash and lit_by_flashlight(ent) then
+        if FR.has_flash and lit_by_flashlight(ent) then
             if not cache.flash then
                 cache.flash = function() draw_list(ent, cache.lists.flash, cache.fb.m) end
             end
@@ -2765,10 +3633,10 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1)
                         bms[d.bone] = M
                     end
                     if M then
-                        cam.PushModelMatrix(M)
-                        render.SetMaterial(d.mat)
+                        FR.push(M)
+                        FR.setmat(d.mat)
                         d.mesh:Draw()
-                        cam.PopModelMatrix()
+                        FR.pop()
                     end
                 end
             end
@@ -2783,7 +3651,7 @@ local function draw_stream(ent, flags, st, is_vm, use_lod1)
     end
 end
 
--- client-side setters invalidate the cached draw lists immediately
+-- client-side setters invalidate cached draw lists / bone matrices immediately
 for _, name in ipairs({ "SetSubMaterial", "SetMaterial", "SetSkin", "SetBodygroup", "SetBodyGroups" }) do
     local f = G["ORIG_" .. name] or (old and old["ORIG_" .. name]) or meta[name]
     G["ORIG_" .. name] = f
@@ -2797,14 +3665,54 @@ do
     local f = G.ORIG_SetBonePosition or (old and old.ORIG_SetBonePosition) or meta.SetBonePosition
     G.ORIG_SetBonePosition = f
     if f then
-        meta.SetBonePosition = function(self, ...)
+        meta.SetBonePosition = function(self, bone, ...)
             self.gmo_bone_ov_frame = FrameNumber()
             local c = self.gmo_cache
-            if c and c.fb then
-                local m = c.fb.m
-                for k in pairs(m) do m[k] = nil end
+            if c then
+                if bone and bone ~= 0 then c.ext_manip = true end
+                if c.fb then
+                    c.fb.valid = false
+                    local m = c.fb.m
+                    for k in pairs(m) do m[k] = nil end
+                end
             end
-            return f(self, ...)
+            return f(self, bone, ...)
+        end
+    end
+end
+do
+    local f = G.ORIG_SetPoseParameter or (old and old.ORIG_SetPoseParameter) or meta.SetPoseParameter
+    G.ORIG_SetPoseParameter = f
+    if f then
+        meta.SetPoseParameter = function(self, name, val, ...)
+            local c = self.gmo_cache
+            if c and val ~= nil then
+                local pv = c.pp
+                local prev = pv[name]
+                if prev == nil or abs_(val - prev) > 1e-4 then
+                    pv[name] = val
+                    if c.fb and not (c.info and c.info.single_bone) then c.fb.valid = false end
+                    local emap = c.st and c.st.ext_pose_map
+                    if emap and emap[string.lower(tostring(name))] ~= nil then
+                        c.next_check = 0
+                    end
+                end
+            end
+            return f(self, name, val, ...)
+        end
+    end
+end
+for _, name in ipairs({ "ManipulateBoneAngles", "ManipulateBonePosition", "ManipulateBoneScale" }) do
+    local f = G["ORIG_" .. name] or (old and old["ORIG_" .. name]) or meta[name]
+    G["ORIG_" .. name] = f
+    if f then
+        meta[name] = function(self, bone, ...)
+            local c = self.gmo_cache
+            if c then
+                if c.fb then c.fb.valid = false end
+                if bone and bone ~= 0 then c.ext_manip = true; c.next_check = 0 end
+            end
+            return f(self, bone, ...)
         end
     end
 end
@@ -3140,13 +4048,13 @@ function V9.load_geometry(raw, st, yield, ver)
     local def_blob, blob, alt_blob = "", "", ""
     if ver == 10 then
         local def_off, main_off, alt_off = V9.read_v10_offsets(raw)
-        if def_off > 0 then def_blob = V9.read_parts(raw, def_off + 1, st.path) end
-        blob = V9.read_parts(raw, main_off + 1, st.path)
-        if alt_off > 0 then alt_blob = V9.read_parts(raw, alt_off + 1, st.path) end
+        if def_off > 0 then def_blob = V9.read_parts(raw, def_off + 1, st.path, yield) end
+        blob = V9.read_parts(raw, main_off + 1, st.path, yield)
+        if alt_off > 0 then alt_blob = V9.read_parts(raw, alt_off + 1, st.path, yield) end
     else
         local pos
-        def_blob, pos = V9.read_parts(raw, 6, st.path)
-        blob = V9.read_parts(raw, pos, st.path)
+        def_blob, pos = V9.read_parts(raw, 6, st.path, yield)
+        blob = V9.read_parts(raw, pos, st.path, yield)
     end
     raw = nil
     yield()
@@ -3422,81 +4330,145 @@ end
 G.marks = { index_group = index_group, ray_group = ray_group, cut = mark_triangles, load = load_geometry }
 
 function meta:DrawModel(flags)
+    if G.priming then return ORIG(self, flags) end
+    if flags and band(flags, SHADOW_FLAGS) ~= 0 then return ORIG(self, flags) end
     local fn = FrameNumber()
-    if fn ~= f_num then update_frame(fn) end
-    if G.priming or not f_en then return ORIG(self, flags) end
+    if fn ~= FR.num then update_frame(fn) end
+    if not FR.en then return ORIG(self, flags) end
+    -- Skip water reflection/refraction RTs (halves draw calls on water maps while keeping ARC9 _rt_* scopes!)
+    if FR.get_rt then
+        local rt = FR.get_rt()
+        if rt then
+            local is_w = FR.water_rt[rt]
+            if is_w == nil then
+                local rn = rt.GetName and string.lower(rt:GetName() or "") or ""
+                is_w = (rn == "_rt_waterreflection" or rn == "_rt_waterrefraction")
+                FR.water_rt[rt] = is_w
+            end
+            if is_w then return ORIG(self, flags) end
+        end
+    end
     local mdl = self:GetModel()
     if not mdl then return ORIG(self, flags) end
     local st = lookup(mdl)
     if not st then return ORIG(self, flags) end
 
-    -- Squared camera distance (nil in headless tests without EyePos/GetPos -> full LOD0+alt build)
-    local dist2
+    -- Squared camera distance & aim vector (nil in headless tests without EyePos/GetPos -> full LOD0+alt build)
+    local dist2, ex, ey, ez, dx, dy, dz
     if self.GetPos and EyePos then
         local ep = self:GetPos()
-        if f_has_eye and ep and ep.Unpack then
-            local x, y, z = ep:Unpack()
-            local dx, dy, dz = x - f_eyex, y - f_eyey, z - f_eyez
+        if FR.has_eye and ep and ep.Unpack then
+            ex, ey, ez = ep:Unpack()
+            dx, dy, dz = ex - FR.eyex, ey - FR.eyey, ez - FR.eyez
             dist2 = dx * dx + dy * dy + dz * dz
         elseif ep and ep.DistToSqr then
-            dist2 = EyePos():DistToSqr(ep)
+            dist2 = ep.x ~= nil and EyePos():DistToSqr(ep) or ep:DistToSqr(EyePos())
         end
     end
 
-    if dist2 and dist2 > f_far2 then return ORIG(self, flags) end
+    if dist2 and dist2 > FR.far2 then return ORIG(self, flags) end
 
     if st.ver == nil then ensure_meta(st) end
 
-    -- Adaptive LOD1 + fast-boot lifecycle for GMOS v10 when running in-game (dist2 ~= nil)
-    if dist2 ~= nil and st.has_lod1 and f_lod1_on then
+    local only_tr = flags and band(flags, STUDIO_TRANSPARENCY) ~= 0
+
+    -- Adaptive LOD1 + aim-prioritized single-slot scheduler for GMOS v10 when running in-game (dist2 ~= nil)
+    if dist2 ~= nil and st.has_lod1 and FR.lod1_on then
         local cache = self.gmo_cache
         local in_lod1 = cache and cache.in_lod1
+        local force_lod0 = cache and (cache.all_m0 == false or cache.ext_anim == true)
         local want_lod1
-        if cache and cache.all_m0 == false then
+        if force_lod0 then
             want_lod1 = false
         elseif in_lod1 then
-            want_lod1 = dist2 > f_lod1_in2
+            want_lod1 = dist2 > FR.lod1_in2
         else
-            want_lod1 = dist2 > f_lod1_out2
+            want_lod1 = dist2 > FR.lod1_out2
         end
         if cache then cache.in_lod1 = want_lod1 end
 
-        -- Always fast-boot compact LOD1 first (~40-80ms) so coarse stand-in disappears almost instantly!
+        -- Fast-boot compact LOD1 first (single-slot, MAIN opaque pass only -> zero re-entry spikes!)
         if not st.lod1_ready and not st.lod1_failed then
-            step_lod1(st)
+            if not only_tr then
+                local d = sqrt_(dist2)
+                local dot = (FR.has_fwd and dx and d > 1e-3) and ((dx * FR.fwdx + dy * FR.fwdy + dz * FR.fwdz) / d) or 1
+                local mult = dot > 0 and (1.5 - dot) or (2.5 - dot)
+                SCH.submit(st, "lod1", d * mult, false)
+                if not SCH.think_seen then SCH.tick(fn) end
+            end
             if st.ready and not want_lod1 then
                 st.last_draw = RealTime()
-                return draw_stream(self, flags, st, false, false)
+                return draw_stream(self, flags, st, false, false, ex, ey, ez)
+            end
+            if st.lod1_ready and want_lod1 then
+                st.last_draw = RealTime()
+                return draw_stream(self, flags, st, false, true, ex, ey, ez)
             end
             return ORIG(self, flags)
         end
 
         if want_lod1 and st.lod1_ready then
             st.last_draw = RealTime()
-            return draw_stream(self, flags, st, false, true)
+            return draw_stream(self, flags, st, false, true, ex, ey, ez)
         end
 
-        -- Close-up (<= gmo_stream_lod1) or custom bodygroups: stream LOD0 while drawing LOD1 seamlessly!
-        if not st.ready then
-            step(st, cache and cache.all_m0 == false or false)
+        -- Close-up (<= gmo_stream_lod1) or custom bodygroups / open doors: upgrade 1 car at a time (aim-prioritized)
+        -- while drawing LOD1 seamlessly! Off-screen models (>81 deg off center & >160u) wait until looked toward.
+        if not st.ready and not st.failed then
+            if not only_tr then
+                local d = sqrt_(dist2)
+                local dot = (FR.has_fwd and dx and d > 1e-3) and ((dx * FR.fwdx + dy * FR.fwdy + dz * FR.fwdz) / d) or 1
+                if force_lod0 or dist2 <= 25600 or dot >= 0.15 then
+                    local mult = dot > 0 and (1.5 - dot) or (2.5 - dot)
+                    SCH.submit(st, "lod0", d * mult, cache and cache.all_m0 == false or false)
+                    if not SCH.think_seen then SCH.tick(fn) end
+                end
+            end
+            if st.ready then
+                st.last_draw = RealTime()
+                return draw_stream(self, flags, st, false, false, ex, ey, ez)
+            end
             if st.lod1_ready then
                 st.last_draw = RealTime()
-                return draw_stream(self, flags, st, false, true)
+                return draw_stream(self, flags, st, false, true, ex, ey, ez)
             end
             return ORIG(self, flags)
         end
-        st.last_draw = RealTime()
-        return draw_stream(self, flags, st, false, false)
-    end
-
-    -- Standard LOD0 path (models without LOD1, gmo_stream_lod1 0, legacy v6-v9, or headless tests)
-    if not st.ready then
-        step(st, dist2 == nil or self.GetBodygroup == nil)
+        if st.ready then
+            st.last_draw = RealTime()
+            return draw_stream(self, flags, st, false, false, ex, ey, ez)
+        end
         return ORIG(self, flags)
     end
-    st.last_draw = RealTime()
-    return draw_stream(self, flags, st, false, false)
+
+    -- Standard LOD0 path (models without LOD1 like wheels/props, gmo_stream_lod1 0, legacy v6-v9, or headless tests)
+    if not st.ready and not st.failed then
+        if dist2 == nil then
+            -- Headless test path (no EyePos/GetPos): advance directly so legacy unit tests run deterministically
+            SCH.deadline = SysTime() + cv_budget:GetFloat() * 0.001
+            step(st, true)
+        elseif not only_tr then
+            local d = sqrt_(dist2)
+            local dot = (FR.has_fwd and dx and d > 1e-3) and ((dx * FR.fwdx + dy * FR.fwdy + dz * FR.fwdz) / d) or 1
+            local mult = dot > 0 and (1.5 - dot) or (2.5 - dot)
+            SCH.submit(st, "lod0_boot", d * mult, self.GetBodygroup == nil)
+            if not SCH.think_seen then SCH.tick(fn) end
+        end
+        return ORIG(self, flags)
+    end
+    if st.ready then
+        st.last_draw = RealTime()
+        return draw_stream(self, flags, st, false, false, ex, ey, ez)
+    end
+    return ORIG(self, flags)
 end
+
+-- Advance at most ONE queued model per frame (using aim-prioritized candidates gathered from the frame's DrawModels)
+hook.Add("Think", "gmo_stream_sched", function()
+    SCH.think_seen = true
+    if not cv_enable:GetBool() then return end
+    SCH.tick(FrameNumber())
+end)
 
 -- free short-lived decoded def tables quickly (5s TTL) & unused IMeshes after 5 minutes
 timer.Create("gmo_stream_gc", 10, 0, function()
@@ -3525,7 +4497,7 @@ timer.Create("gmo_stream_gc", 10, 0, function()
             evicted = true
         end
     end
-    if evicted and collectgarbage then collectgarbage("step", 200) end
+    if evicted and collectgarbage then collectgarbage("step", 32) end
 end)
 
 -- view models: the engine draws them itself, without Lua's DrawModel. While the current model is streamed and
@@ -3542,7 +4514,15 @@ hook.Add("PreDrawViewModel", "gmo_stream_vm", function(vm)
     if not IsValid(vm) then return end
     local mdl = cv_enable:GetBool() and vm:GetModel()
     local st = mdl and mdl ~= "" and lookup(mdl) or nil
-    if st and not st.ready then step(st, false) end
+    if st and not st.ready and not st.failed then
+        local fn = FrameNumber()
+        if SCH.vm_frame ~= fn then
+            SCH.vm_frame = fn
+            if st.ver == nil then ensure_meta(st) end
+            SCH.deadline = SysTime() + cv_budget:GetFloat() * 0.001
+            step(st, false)
+        end
+    end
     if st and st.ready then
         vm.gmo_vm_st = st
         if vm.RenderOverride == nil then vm.RenderOverride = vm_override end
@@ -3551,19 +4531,25 @@ hook.Add("PreDrawViewModel", "gmo_stream_vm", function(vm)
     end
 end)
 
--- decode the view models of the weapons the player carries before they are drawn (one slice per frame):
+-- decode the view models of the weapons the player carries before they are drawn (one slice per frame, only when idle):
 -- otherwise the stand-in mesh shows in the hand for a moment at the first draw
 local warm_next = 0
 hook.Add("Think", "gmo_stream_warm", function()
     local now = RealTime()
-    if now < warm_next or not cv_enable:GetBool() then return end
+    if now < warm_next or SCH.a_st ~= nil or not cv_enable:GetBool() then return end
     local ply = LocalPlayer()
     if not IsValid(ply) then return end
     for _, w in ipairs(ply:GetWeapons()) do
         local m = w.GetWeaponViewModel and w:GetWeaponViewModel()
         local st = m and m ~= "" and lookup(m) or nil
         if st and not st.ready and not st.failed then
-            step(st, false)
+            local fn = FrameNumber()
+            if SCH.vm_frame ~= fn then
+                SCH.vm_frame = fn
+                if st.ver == nil then ensure_meta(st) end
+                SCH.deadline = SysTime() + cv_upgrade_ms:GetFloat() * 0.001
+                step(st, false)
+            end
             return
         end
     end

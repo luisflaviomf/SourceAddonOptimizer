@@ -35,7 +35,7 @@ from .codec import (
 )
 
 PACKAGE = Path(__file__).resolve().parent
-CORE_VERSION = 2
+CORE_VERSION = 3
 BLOB_DIR = "data_static/gmoa"
 SILENCE_REL = "sound/gmoa/_silence.wav"
 MAX_INLINE_LUA_LZMA = 48 * 1024  # Safe margin under GMod AddCSLuaFile 64 KiB LZMA ceiling

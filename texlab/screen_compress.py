@@ -758,6 +758,27 @@ def _stream_direct(prepared: list) -> dict:
     return out
 
 
+def _repair_single_mip_nolod(root: Path) -> int:
+    """Set TEXTUREFLAGS_NOLOD (0x0200) on kept single-mip VTFs so Source never logs a load warning."""
+    mat = next((p for p in root.iterdir() if p.is_dir() and p.name.lower() == "materials"), None)
+    if mat is None:
+        return 0
+    repaired = 0
+    for p in sorted(mat.rglob("*")):
+        if not p.is_file() or p.suffix.lower() != ".vtf":
+            continue
+        try:
+            raw = p.read_bytes()
+            v = read_vtf(raw)
+        except Exception:
+            continue
+        if v.mip_count == 1 and (v.flags & NOLOD) == 0 and len(raw) >= 24:
+            patched = raw[:20] + struct.pack("<I", v.flags | NOLOD) + raw[24:]
+            _write_atomic(p, patched)
+            repaired += 1
+    return repaired
+
+
 def run(root: Path, vtfcmd: Path, profile: str = "q50", jobs: int = 4, report_path: Path | None = None,
         method: str = "lanczos", encode_jobs: int | None = None) -> dict:
     """`jobs`: worker processes of the analysis and of the image preparation, and writer threads.
@@ -766,6 +787,10 @@ def run(root: Path, vtfcmd: Path, profile: str = "q50", jobs: int = 4, report_pa
     root = Path(root)
     if encode_jobs is None:
         encode_jobs = max(1, jobs, (os.cpu_count() or 2) - 2)
+    from .materials import repair_vmt_under
+    vmt_repaired = repair_vmt_under(root)
+    if vmt_repaired > 0:
+        print(f"[VMTREPAIR] Repaired {vmt_repaired} malformed VMT file(s) under {root.name}.", flush=True)
     _emit("PROGRESS", "analyze", 0, 1, "")
     tmp_holder = tempfile.TemporaryDirectory(prefix="texscreen_")
     # one pool for the analysis and the image preparation: its processes are started once
@@ -819,6 +844,10 @@ def run(root: Path, vtfcmd: Path, profile: str = "q50", jobs: int = 4, report_pa
             for item in items:
                 if item.rel.replace("\\", "/").lower() in streamed:
                     item.action, item.reason = "stream", "stream"
+    if profile != "exact":
+        nolod_fixed = _repair_single_mip_nolod(root)
+        if nolod_fixed > 0:
+            print(f"[VTFREPAIR] Added TEXTUREFLAGS_NOLOD to {nolod_fixed} single-mip VTF(s).", flush=True)
     for item in items:
         item.after = item.path.stat().st_size
     report = {

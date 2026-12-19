@@ -65,12 +65,21 @@ do
 
     local ENTRIES = {}
     local BYREF = {}
+    local unmounted_n = 0
     local SOUNDSCRIPTS = GMOA.SoundScripts or {}
     GMOA.SoundScripts = SOUNDSCRIPTS
     local urgent, c0_queue, bg_queue = {}, {}, {}
     local PENDING = GMOA.Pending or setmetatable({}, { __mode = "k" })
     local SWAPPED = GMOA.Swapped or setmetatable({}, { __mode = "k" })
     GMOA.Pending, GMOA.Swapped = PENDING, SWAPPED
+    local has_stubs = next(PENDING) ~= nil or next(SWAPPED) ~= nil
+
+    local function mark_done(e)
+        if not e._done then
+            e._done = true
+            unmounted_n = unmounted_n - 1
+        end
+    end
 
     local function strip_prefix(s)
         if type(s) ~= "string" then return "", "" end
@@ -188,7 +197,17 @@ do
                     local ref = norm(ln)
                     MOUNTED[ref] = true
                     local e = BYREF[ref]
-                    if e then e.mounted = true end
+                    if e and not e.mounted then
+                        local all_ok = true
+                        local refs = e.refs
+                        for r = 1, #refs do
+                            if not MOUNTED[refs[r]] then all_ok = false; break end
+                        end
+                        if all_ok then
+                            e.mounted = true
+                            mark_done(e)
+                        end
+                    end
                 end
             end
         end
@@ -325,6 +344,7 @@ do
             end
         end
         e.mounted = true
+        mark_done(e)
         stats.reused = stats.reused + 1
         return true
     end
@@ -377,19 +397,20 @@ do
         end
         local path = write_gma(files)
         if not path then
-            for _, it in ipairs(items) do it.e.failed = true end
+            for _, it in ipairs(items) do it.e.failed = true; mark_done(it.e) end
             stats.failed = stats.failed + #items
             return false
         end
         local ok = mount_gma("data/" .. path)
         if not ok then
-            for _, it in ipairs(items) do it.e.failed = true end
+            for _, it in ipairs(items) do it.e.failed = true; mark_done(it.e) end
             stats.failed = stats.failed + #items
             return false
         end
         pcall(cache_add, path, bytes, slugs, files[1].name)
         for _, it in ipairs(items) do
             it.e.mounted = true
+            mark_done(it.e)
             for r = 1, #it.e.refs do MOUNTED[it.e.refs[r]] = true end
             upgrade_waiters(it.e)
         end
@@ -428,6 +449,7 @@ do
             GMOA.SetYield(prev_y)
             if not wav then
                 e.failed = true
+                mark_done(e)
                 stats.failed = stats.failed + 1
                 print("[GMOA] sync decode failed " .. tostring(e.refs[1]) .. ": " .. tostring(err))
                 return false
@@ -483,6 +505,7 @@ do
     -- Checks if all GMOA sounds named by soundName are mounted (sync-decoding tiny ones);
     -- returns (true, nil) if safe to call C++ engine, or (false, blocking_entry) if giant cold sound is decoding.
     local function ready_or_shield(soundName)
+        if unmounted_n <= 0 then return true, nil end
         local e, sc = lookup_entries(soundName)
         if e then
             if is_mounted(e) or ensure_sync(e) then return true, nil end
@@ -541,109 +564,133 @@ do
         O.CSP_GetSoundLevel = O.CSP_GetSoundLevel or CSP.GetSoundLevel
 
         if O.CSP_Play then
-            CSP.Play = function(self, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_Play(r, ...) end
-                local p = PENDING[self]
-                if p then p.playing = true; p.stopped = false; return end
-                return O.CSP_Play(self, ...)
+            CSP.Play = function(self)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_Play(r) end
+                    local p = PENDING[self]
+                    if p then p.playing = true; p.stopped = false; return end
+                end
+                return O.CSP_Play(self)
             end
         end
         if O.CSP_PlayEx then
-            CSP.PlayEx = function(self, vol, pitch, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_PlayEx(r, vol, pitch, ...) end
-                local p = PENDING[self]
-                if p then
-                    p.playing = true; p.stopped = false
-                    if vol ~= nil then p.vol = vol end
-                    if pitch ~= nil then p.pitch = pitch end
-                    return
+            CSP.PlayEx = function(self, vol, pitch)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_PlayEx(r, vol, pitch) end
+                    local p = PENDING[self]
+                    if p then
+                        p.playing = true; p.stopped = false
+                        if vol ~= nil then p.vol = vol end
+                        if pitch ~= nil then p.pitch = pitch end
+                        return
+                    end
                 end
-                return O.CSP_PlayEx(self, vol, pitch, ...)
+                return O.CSP_PlayEx(self, vol, pitch)
             end
         end
         if O.CSP_ChangeVolume then
-            CSP.ChangeVolume = function(self, vol, delta, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_ChangeVolume(r, vol, delta, ...) end
-                local p = PENDING[self]
-                if p then if vol ~= nil then p.vol = vol end; return end
-                return O.CSP_ChangeVolume(self, vol, delta, ...)
+            CSP.ChangeVolume = function(self, vol, delta)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_ChangeVolume(r, vol, delta) end
+                    local p = PENDING[self]
+                    if p then if vol ~= nil then p.vol = vol end; return end
+                end
+                return O.CSP_ChangeVolume(self, vol, delta)
             end
         end
         if O.CSP_ChangePitch then
-            CSP.ChangePitch = function(self, pitch, delta, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_ChangePitch(r, pitch, delta, ...) end
-                local p = PENDING[self]
-                if p then if pitch ~= nil then p.pitch = pitch end; return end
-                return O.CSP_ChangePitch(self, pitch, delta, ...)
+            CSP.ChangePitch = function(self, pitch, delta)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_ChangePitch(r, pitch, delta) end
+                    local p = PENDING[self]
+                    if p then if pitch ~= nil then p.pitch = pitch end; return end
+                end
+                return O.CSP_ChangePitch(self, pitch, delta)
             end
         end
         if O.CSP_SetSoundLevel then
-            CSP.SetSoundLevel = function(self, lvl, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_SetSoundLevel(r, lvl, ...) end
-                local p = PENDING[self]
-                if p then p.lvl = lvl; return end
-                return O.CSP_SetSoundLevel(self, lvl, ...)
+            CSP.SetSoundLevel = function(self, lvl)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_SetSoundLevel(r, lvl) end
+                    local p = PENDING[self]
+                    if p then p.lvl = lvl; return end
+                end
+                return O.CSP_SetSoundLevel(self, lvl)
             end
         end
         if O.CSP_SetDSP then
-            CSP.SetDSP = function(self, dsp, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_SetDSP(r, dsp, ...) end
-                local p = PENDING[self]
-                if p then p.dsp = dsp; return end
-                return O.CSP_SetDSP(self, dsp, ...)
+            CSP.SetDSP = function(self, dsp)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_SetDSP(r, dsp) end
+                    local p = PENDING[self]
+                    if p then p.dsp = dsp; return end
+                end
+                return O.CSP_SetDSP(self, dsp)
             end
         end
         if O.CSP_Stop then
-            CSP.Stop = function(self, ...)
-                local r = SWAPPED[self]
-                if r then SWAPPED[self] = nil; return O.CSP_Stop(r, ...) end
-                local p = PENDING[self]
-                if p then p.stopped = true; p.playing = false; PENDING[self] = nil end
-                return O.CSP_Stop(self, ...)
+            CSP.Stop = function(self)
+                if has_stubs then
+                    local r = SWAPPED[self]
+                    if r then SWAPPED[self] = nil; return O.CSP_Stop(r) end
+                    local p = PENDING[self]
+                    if p then p.stopped = true; p.playing = false; PENDING[self] = nil end
+                end
+                return O.CSP_Stop(self)
             end
         end
         if O.CSP_FadeOut then
-            CSP.FadeOut = function(self, sec, ...)
-                local r = SWAPPED[self]
-                if r then return O.CSP_FadeOut(r, sec, ...) end
-                local p = PENDING[self]
-                if p then
-                    p.stopped = true; p.playing = false; PENDING[self] = nil
-                    return O.CSP_Stop(self)
+            CSP.FadeOut = function(self, sec)
+                if has_stubs then
+                    local r = SWAPPED[self]
+                    if r then return O.CSP_FadeOut(r, sec) end
+                    local p = PENDING[self]
+                    if p then
+                        p.stopped = true; p.playing = false; PENDING[self] = nil
+                        return O.CSP_Stop(self)
+                    end
                 end
-                return O.CSP_FadeOut(self, sec, ...)
+                return O.CSP_FadeOut(self, sec)
             end
         end
         if O.CSP_IsPlaying then
-            CSP.IsPlaying = function(self, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_IsPlaying(r, ...) end
-                local p = PENDING[self]
-                if p then return p.playing and not p.stopped end
-                return O.CSP_IsPlaying(self, ...)
+            CSP.IsPlaying = function(self)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_IsPlaying(r) end
+                    local p = PENDING[self]
+                    if p then return p.playing and not p.stopped end
+                end
+                return O.CSP_IsPlaying(self)
             end
         end
         if O.CSP_GetVolume then
-            CSP.GetVolume = function(self, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_GetVolume(r, ...) end
-                local p = PENDING[self]
-                if p then return p.vol end
-                return O.CSP_GetVolume(self, ...)
+            CSP.GetVolume = function(self)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_GetVolume(r) end
+                    local p = PENDING[self]
+                    if p then return p.vol end
+                end
+                return O.CSP_GetVolume(self)
             end
         end
         if O.CSP_GetPitch then
-            CSP.GetPitch = function(self, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_GetPitch(r, ...) end
-                local p = PENDING[self]
-                if p then return p.pitch end
-                return O.CSP_GetPitch(self, ...)
+            CSP.GetPitch = function(self)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_GetPitch(r) end
+                    local p = PENDING[self]
+                    if p then return p.pitch end
+                end
+                return O.CSP_GetPitch(self)
             end
         end
         if O.CSP_GetSoundLevel then
-            CSP.GetSoundLevel = function(self, ...)
-                local r = SWAPPED[self]; if r then return O.CSP_GetSoundLevel(r, ...) end
-                local p = PENDING[self]
-                if p then return p.lvl or 75 end
-                return O.CSP_GetSoundLevel(self, ...)
+            CSP.GetSoundLevel = function(self)
+                if has_stubs then
+                    local r = SWAPPED[self]; if r then return O.CSP_GetSoundLevel(r) end
+                    local p = PENDING[self]
+                    if p then return p.lvl or 75 end
+                end
+                return O.CSP_GetSoundLevel(self)
             end
         end
     end
@@ -659,6 +706,7 @@ do
             -- (`istable(stub) == false`, never touches unmounted soundName -> zero Gotcha-B!)
             local stub = O.CreateSound(ent, SILENCE_PATH, filter, ...)
             if stub and blocker then
+                has_stubs = true
                 PENDING[stub] = {
                     ent = ent, soundName = soundName, filter = filter,
                     entry = blocker, playing = false, vol = 1, pitch = 100,
@@ -706,7 +754,7 @@ do
     if sound and sound.PlayFile then
         O.SoundPlayFile = O.SoundPlayFile or sound.PlayFile
         sound.PlayFile = function(path, ...)
-            if type(path) == "string" then
+            if unmounted_n > 0 and type(path) == "string" then
                 local lp = norm(path)
                 if BYREF[lp] then ready_or_shield(lp) end
             end
@@ -786,7 +834,7 @@ do
     end
 
     hook.Add("OnEntityCreated", "gmoa_ent_scan", function(ent)
-        if not IsValid(ent) then return end
+        if unmounted_n <= 0 or not IsValid(ent) then return end
         if timer and timer.Simple then
             timer.Simple(0, function() scan_entity(ent) end)
         else
@@ -795,6 +843,7 @@ do
     end)
 
     hook.Add("PlayerSwitchWeapon", "gmoa_wep_scan", function(_ply, _oldWep, newWep)
+        if unmounted_n <= 0 then return end
         if IsValid(newWep) then scan_entity(newWep) end
     end)
 
@@ -830,6 +879,7 @@ do
                     stats.preload_n = stats.preload_n + 1
                 else
                     e.failed = true
+                    mark_done(e)
                     stats.failed = stats.failed + 1
                     print("[GMOA] preload failed " .. tostring(e.refs[1]) .. ": " .. tostring(err))
                 end
@@ -861,9 +911,11 @@ do
                 }
                 ENTRIES[#ENTRIES + 1] = e
                 added[#added + 1] = e
+                unmounted_n = unmounted_n + 1
                 for r = 1, #refs do
                     BYREF[refs[r]] = BYREF[refs[r]] or e
                 end
+                is_mounted(e)
             end
         end
         return added
@@ -970,6 +1022,7 @@ do
                     end
                 else
                     e.failed = true
+                    mark_done(e)
                     stats.failed = stats.failed + 1
                     print("[GMOA] decode failed " .. tostring(e.refs[1]) .. ": " .. tostring(err))
                 end
@@ -1009,7 +1062,7 @@ do
     end)
 
     local function queue_background()
-        if not prefetch:GetBool() then return end
+        if unmounted_n <= 0 or not prefetch:GetBool() then return end
         local list = {}
         for i = 1, #ENTRIES do
             local e = ENTRIES[i]
@@ -1022,15 +1075,17 @@ do
     end
 
     local function on_map()
-        if ents and ents.GetAll then
-            for _, ent in ipairs(ents.GetAll()) do scan_entity(ent) end
-        end
-        if LocalPlayer then
-            local ok, lp = pcall(LocalPlayer)
-            if ok and IsValid(lp) and lp.GetWeapons then
-                local wok, weps = pcall(lp.GetWeapons, lp)
-                if wok and type(weps) == "table" then
-                    for _, w in ipairs(weps) do scan_entity(w) end
+        if unmounted_n > 0 then
+            if ents and ents.GetAll then
+                for _, ent in ipairs(ents.GetAll()) do scan_entity(ent) end
+            end
+            if LocalPlayer then
+                local ok, lp = pcall(LocalPlayer)
+                if ok and IsValid(lp) and lp.GetWeapons then
+                    local wok, weps = pcall(lp.GetWeapons, lp)
+                    if wok and type(weps) == "table" then
+                        for _, w in ipairs(weps) do scan_entity(w) end
+                    end
                 end
             end
         end

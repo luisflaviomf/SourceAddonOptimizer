@@ -1524,7 +1524,7 @@ def test_lua_runtime_on_entity_created_prewarm_and_deferred_model(tmp_path, monk
     }
     root, slug = _setup_phase_b_addon(tmp_path, monkeypatch, models, seed0=310)
     rt, g = _boot_runtime(root, slug, [v[0] for v in models.values()])
-    assert g.GMOT.CORE == 5 == texture_stream.CORE_VERSION
+    assert g.GMOT.CORE == 6 == texture_stream.CORE_VERSION
 
     # Queue car_old normally, then spawn car_new via OnEntityCreated -> car_new jumps to front
     g.GMOT.Want(b"models/car_old.mdl")
@@ -1751,6 +1751,106 @@ def test_runtime_lua_stays_under_64kb_addcsluafile_limit_with_external_manifest(
     rt2.execute(STRICT_GLOBALS)
     rt2.execute(inline_src)
     assert len(g2.GMOT.Entries) == 1
+
+
+def test_lua_runtime_warm_15car_think_zero_vector_allocs_and_fast_setmaterial(tmp_path, monkeypatch):
+    """On a warm 15-car session (300 entities, all textures cached & under VRAM budget), Think must
+    avoid per-frame EyePos/WorldSpaceCenter Vector allocations, throttle ents.GetAll and GetSubMaterial,
+    and keep render.SetMaterial zero-vararg & zero-GC."""
+    models = {f"models/car_{k}.mdl": (f"models/cars/c{k}", 256) for k in range(3)}
+    root, slug = _setup_phase_b_addon(tmp_path, monkeypatch, models, seed0=410)
+    counters_stub = rb"""
+    CLK = 10.0
+    function SysTime() return CLK end
+    CALLS = { eye = 0, wsc = 0, getall = 0, submat = 0 }
+    local orig_eye = EyePos
+    function EyePos() CALLS.eye = CALLS.eye + 1; return orig_eye() end
+    function ENTM:WorldSpaceCenter() CALLS.wsc = CALLS.wsc + 1; return self.pos or Vector(100, 0, 0) end
+    function ENTM:GetSubMaterial(s) CALLS.submat = CALLS.submat + 1; return "" end
+    local orig_getall = ents.GetAll
+    ents.GetAll = function() CALLS.getall = CALLS.getall + 1; return orig_getall() end
+    HELD = setmetatable({ model = "models/car_0.mdl", valid = true, mats = { "a", "b", "c", "d" } }, ENTM)
+    PLY = {
+        valid = true,
+        GetFOV = function() return 75 end,
+        GetActiveWeapon = function() return HELD end,
+        GetViewModel = function() return HELD end,
+        GetHands = function() return nil end,
+        GetWeapons = function() return { HELD } end,
+    }
+    function LocalPlayer() return PLY end
+    """
+    rt, g = _boot_runtime(root, slug, [v[0] for v in models.values()], before_strict=counters_stub)
+    # Build 15 car entities (32 materials each) + 285 props = 300 entities
+    rt.execute(rb"""
+    local m32 = {}
+    for i = 1, 32 do m32[i] = "mat_" .. i end
+    ENTS = {}
+    for i = 1, 15 do
+        ENTS[i] = setmetatable({ model = "models/car_" .. ((i - 1) % 3) .. ".mdl", valid = true, mats = m32 }, ENTM)
+    end
+    for i = 16, 300 do
+        ENTS[i] = setmetatable({ model = "models/prop_static.mdl", valid = true, mats = { "m0" } }, ENTM)
+    end
+    """)
+    think = g.HOOKS[b"Think/gmot_stream"]
+    # Warm up until all textures are decoded & applied and first sweep completes
+    for _ in range(400):
+        g.CLK = g.CLK + (1.0 / 60.0)
+        think()
+    assert all(e.state == 3 for e in g.GMOT.Entries.values())
+
+    # Reset counters & measure 60 warm frames (1.0 second at 60 FPS) + 1318 render.SetMaterial calls/frame
+    rt.execute(rb"""
+    CALLS.eye, CALLS.wsc, CALLS.getall, CALLS.submat = 0, 0, 0, 0
+    WARM_MAT = Material("models/cars/c0")
+    render.SetMaterial(WARM_MAT)
+    """)
+    for _ in range(60):
+        g.CLK = g.CLK + (1.0 / 60.0)
+        think()
+    assert g.CALLS.eye == 0, f"Warm session called EyePos() {g.CALLS.eye} times (Vector alloc!)"
+    assert g.CALLS.wsc == 0, f"Warm session called WorldSpaceCenter() {g.CALLS.wsc} times (Vector alloc!)"
+    assert g.CALLS.getall <= 3, f"Warm session called ents.GetAll() {g.CALLS.getall} times in 60 frames"
+    # Before optimization: 15 cars * 32 submats * 15 sweeps + 60 * 8 held = >7,500 calls/sec.
+    # Now throttled to <= 1 full submat sweep/sec + 4 Hz held check (~800 calls/sec).
+    assert g.CALLS.submat <= 1200, f"Warm session polled GetSubMaterial {g.CALLS.submat} times in 60 frames"
+
+    # Verify render.SetMaterial warm path allocates 0 bytes across 1,500 calls
+    gc_delta = rt.eval(rb"""
+    (function()
+        local sm = render.SetMaterial
+        local mat = WARM_MAT
+        for i = 1, 100 do sm(mat) end
+        collectgarbage("collect")
+        collectgarbage("stop")
+        local m0 = collectgarbage("count")
+        for i = 1, 1500 do sm(mat) end
+        local d = collectgarbage("count") - m0
+        collectgarbage("restart")
+        return d
+    end)()
+    """)
+    assert gc_delta < 1.0, f"render.SetMaterial warm wrapper allocated {gc_delta:.2f} KiB over 1500 calls"
+
+
+def test_classify_does_not_treat_model_refract_materials_as_effect_class():
+    """Car headlight/taillight Refract materials under materials/models/ must stay CLASS_OTHER (not
+    CLASS_EFFECT) when unreferenced by models/pcf so they don't prematurely trigger t=3s effect prefetch."""
+    ours = {"models/diggercars/car/headlight_glass", "effects/spark_refract"}
+    refs = {
+        "models/diggercars/car/headlight_glass": [("models/diggercars/car/headlight_glass", "$refracttinttexture")],
+        "effects/spark_refract": [("effects/spark_refract", "$basetexture")],
+    }
+    shaders = {
+        "models/diggercars/car/headlight_glass": "refract",
+        "effects/spark_refract": "refract",
+    }
+    cls = texture_stream.classify(ours, set(), refs, shaders, [])
+    assert cls["models/diggercars/car/headlight_glass"] == texture_stream.CLASS_OTHER
+    assert cls["effects/spark_refract"] == texture_stream.CLASS_EFFECT
+
+
 
 
 

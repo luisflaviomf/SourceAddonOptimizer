@@ -564,3 +564,101 @@ def test_firstperson_detects_attachment_models_from_lua(tmp_path):
     assert classes.get("models/weapons/atts/acog.mdl") == "near"
 
 
+def test_parse_keyvalues_preserves_double_slash_inside_quoted_texture_path():
+    """Regression for ARC9 scope_awp.vmt: '//' inside double quotes is a path separator, NOT a comment."""
+    from texlab.materials import parse_keyvalues, normalize_texture_ref
+
+    vmt = (
+        '"VertexLitGeneric"\n'
+        '{\n'
+        '    "$baseTexture" "models/csgo/shared/scope"\n'
+        '    "$bumpMap" "models//csgo/shared/scope_normal" // real trailing comment\n'
+        '    "$phong" "1"\n'
+        '    "$envmap" "env_cubemap"\n'
+        '}\n'
+    )
+    shader, params = parse_keyvalues(vmt)
+    assert shader == "vertexlitgeneric"
+    assert params["$bumpmap"] == "models//csgo/shared/scope_normal"
+    assert normalize_texture_ref(params["$bumpmap"]) == "models/csgo/shared/scope_normal"
+    assert params["$phong"] == "1"
+    assert params["$envmap"] == "env_cubemap"
+
+
+def test_vmt_brace_repair_fixes_unclosed_blocks_and_preserves_valid_and_latin1_files(tmp_path):
+    """Python texscreen VMT repair mirrors C# VmtSyntaxRepairService: fixes ford_fairlane/chrome_rusty.vmt
+    and nested unclosed blocks (simfphys), ignores braces in quotes/comments, refuses min_depth < 0,
+    and preserves raw non-UTF-8 bytes verbatim."""
+    from texlab.materials import repair_vmt_text, repair_vmt_under, vmt_brace_balance
+
+    # Valid GoldSrc alpha texture with '{' inside quotes and comment with '{'
+    valid = '"vertexlitgeneric"\r\n{\r\n\t// original: { x\r\n\t"$basetexture" "halflife/{grate2"\r\n}\r\n'
+    assert vmt_brace_balance(valid) == (0, 0)
+    assert repair_vmt_text(valid) == (valid, 0)
+
+    # Earlier unmatched '}' (min_depth < 0) must NOT auto-repair even when final depth > 0
+    assert vmt_brace_balance('"Shader" { } } {') == (0, -1)
+    assert repair_vmt_text('"Shader" { } } { {') == ('"Shader" { } } { {', 0)
+
+    addon = tmp_path / "vmt_addon"
+    mat = addon / "materials" / "models" / "diggercars" / "ford_fairlane"
+    mat.mkdir(parents=True)
+    # Exact chrome_rusty.vmt pattern (missing outer '}')
+    chrome_rusty = (
+        '"VertexLitGeneric"\r\n{\r\n'
+        '\t"$basetexture" "models/DiggerCars/ford_fairlane/chrome_rusty"\r\n'
+        '\t"$phong" "1" // comment\r\n'
+        '\t"$colorfix" "{255 255 255}"\r\n'
+        '\t"Proxies"\r\n\t{\r\n\t\t"Equals"\r\n\t\t{\r\n'
+        '\t\t\tsrcVar1 $colorfix\r\n\t\t\tresultVar\t$color\r\n'
+        '\t\t}\r\n\t}\r\n\r\n'
+    )
+    (mat / "chrome_rusty.vmt").write_bytes(chrome_rusty.encode("latin-1"))
+    # Nested missing 2 closing braces + non-UTF-8 Latin-1 byte in comment
+    nested = (
+        b'"VertexlitGeneric"\n{\n\t// coment\xe1rio\n'
+        b'\t"$basetexture" "models/test/a"\n\tProxies {\n\t\t"ColorSlot2" { name "x" }\n'
+    )
+    (mat / "nested2.vmt").write_bytes(nested)
+    (mat / "valid.vmt").write_bytes(valid.encode("latin-1"))
+    # Include one valid VTF so screen_compress.run executes end-to-end under exact profile (no VTFCmd needed)
+    (mat / "a.vtf").write_bytes(make_vtf(32, 32, 13, np.random.default_rng(99)))
+
+    report = run(addon, tmp_path / "no_vtfcmd.exe", "exact", jobs=1, report_path=tmp_path / "rep.json")
+    assert report["files"] == 1
+    assert vmt_brace_balance((mat / "chrome_rusty.vmt").read_text(encoding="latin-1")) == (0, 0)
+    repaired_nested = (mat / "nested2.vmt").read_bytes()
+    assert b"\xe1" in repaired_nested
+    assert vmt_brace_balance(repaired_nested.decode("latin-1")) == (0, 0)
+    assert (mat / "valid.vmt").read_bytes() == valid.encode("latin-1")
+    # Second pass is an idempotent no-op
+    assert repair_vmt_under(addon) == 0
+
+
+def test_repair_single_mip_nolod_fixes_unflagged_kept_vtfs_outside_exact(tmp_path):
+    """Regression for simfphys spark.vtf: kept single-mip VTFs missing TEXTUREFLAGS_NOLOD (0x200)
+    get patched in non-exact profiles while exact stays byte-identical."""
+    from texlab.screen_compress import _repair_single_mip_nolod
+
+    addon = tmp_path / "nolod_addon"
+    fx = addon / "materials" / "effects" / "simfphys_armed"
+    fx.mkdir(parents=True)
+    spark = fx / "spark.vtf"
+    raw = make_vtf(32, 64, 13, np.random.default_rng(77), flags=0x14C, mips=1)
+    spark.write_bytes(raw)
+    assert (read_vtf(spark).flags & 0x200) == 0
+
+    # exact profile leaves untouched VTFs byte-identical
+    run(addon, tmp_path / "no_vtfcmd.exe", "exact", jobs=1, report_path=tmp_path / "rep_exact.json")
+    assert spark.read_bytes() == raw
+
+    # repair helper sets NOLOD bit without altering dimensions/pixels/size
+    assert _repair_single_mip_nolod(addon) == 1
+    fixed = read_vtf(spark)
+    assert (fixed.flags & 0x200) == 0x200 and fixed.flags == (0x14C | 0x200)
+    assert spark.stat().st_size == len(raw)
+    assert _repair_single_mip_nolod(addon) == 0
+
+
+
+
