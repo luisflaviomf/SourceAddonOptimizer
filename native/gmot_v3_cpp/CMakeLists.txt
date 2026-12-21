@@ -17,11 +17,14 @@ if (MSVC)
     # Compile ONLY gmot_v3_avx2.cpp with /arch:AVX2 (guarded by runtime CPUID+XGETBV dispatch)
     set_source_files_properties(gmot_v3_avx2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
 else()
-    target_compile_options(gmot_v3_native PRIVATE -O3 -Wall)
-    set_source_files_properties(gmot_v3_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    target_compile_options(gmot_v3_native PRIVATE -O3 -ffp-contract=off -Wall)
+    set_source_files_properties(gmot_v3_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -ffp-contract=off")
+endif()
+
+if(WIN32)
+    set_target_properties(gmot_v3_native PROPERTIES PREFIX "")
 endif()
 
 set_target_properties(gmot_v3_native PROPERTIES
-    PREFIX ""
     OUTPUT_NAME "gmot_v3_native"
 )

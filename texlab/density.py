@@ -177,6 +177,27 @@ def _model_usage(args) -> list[tuple]:
     return rows
 
 
+def _find_subdir(parent: Path, name: str) -> Path | None:
+    direct = parent / name
+    if direct.is_dir():
+        return direct
+    want = name.lower()
+    try:
+        for p in parent.iterdir():
+            if p.is_dir() and p.name.lower() == want:
+                return p
+    except OSError:
+        pass
+    return None
+
+
+def _iter_ext(root: Path | None, ext: str) -> list[Path]:
+    if root is None or not root.is_dir():
+        return []
+    want = ext.lower()
+    return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == want)
+
+
 def usage_tasks(addon_root: Path, extra_roots: list[Path] | None = None,
                 first_person_ref: float | None = None) -> list[tuple]:
     """One task per model (sorted), for _model_usage on any executor.
@@ -184,7 +205,7 @@ def usage_tasks(addon_root: Path, extra_roots: list[Path] | None = None,
     (texlab.firstperson) get densities scaled to their view-model look."""
     addon_root = Path(addon_root)
     roots = tuple([str(addon_root)] + [str(r) for r in (extra_roots or [])])
-    models = sorted((addon_root / "models").rglob("*.mdl"))
+    models = _iter_ext(_find_subdir(addon_root, "models"), ".mdl")
     streams = {}
     if (addon_root / "lua" / "autorun" / "client").is_dir():
         from model_stream.geometry import read_manifests
@@ -224,7 +245,7 @@ def sibling_roots(addon_root: Path) -> list[Path]:
     out = []
     for d in sorted(dirs, key=lambda q: q.name.lower()):
         n = d.name.lower()
-        if me.startswith(n) or n.startswith(me) or n.endswith("_work") or not (d / "models").is_dir():
+        if me.startswith(n) or n.startswith(me) or n.endswith("_work") or _find_subdir(d, "models") is None:
             continue
         if packing.copies_of_each_other(addon_root, d):
             continue
@@ -237,9 +258,10 @@ def sibling_usage_tasks(addon_root: Path, first_person_ref: float | None = None)
     addon (their densities decide its textures as well). Header-only prefilter: MDL texture names x
     cdmaterials against this addon's VMT/VTF files (directly, or through the sibling's own VMT)."""
     addon_root = Path(addon_root)
-    mat = addon_root / "materials"
-    if not mat.is_dir():
+    mat = _find_subdir(addon_root, "materials")
+    if mat is None:
         return []
+    own_resolver = MaterialResolver([addon_root])
     from .source_model import _read_mdl
     tasks = []
     for sib in sibling_roots(addon_root):
@@ -249,7 +271,7 @@ def sibling_usage_tasks(addon_root: Path, first_person_ref: float | None = None)
             from .firstperson import classify
             fp = classify(sib)
         roots = (str(sib), str(addon_root))
-        for m in sorted((sib / "models").rglob("*.mdl")):
+        for m in _iter_ext(_find_subdir(sib, "models"), ".mdl"):
             try:
                 _v, _n, _c, textures, cdmats, _sk, _bp = _read_mdl(m)
             except Exception:
@@ -258,11 +280,11 @@ def sibling_usage_tasks(addon_root: Path, first_person_ref: float | None = None)
             for tex in textures:
                 for cd in cdmats:
                     rel = (cd.strip("/\\") + "/" + tex).replace("\\", "/").lower()
-                    if (mat / (rel + ".vmt")).is_file():
+                    if own_resolver.find(rel, "vmt") is not None:
                         hit = True
                         break
                     material = resolver.material(rel)
-                    if material is not None and any((mat / (r + ".vtf")).is_file() for r in material.textures.values()):
+                    if material is not None and any(own_resolver.find(r, "vtf") is not None for r in material.textures.values()):
                         hit = True
                         break
                 if hit:

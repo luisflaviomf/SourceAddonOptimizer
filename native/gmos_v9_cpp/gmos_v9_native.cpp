@@ -13,9 +13,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+
+#if defined(_WIN32)
+#  define GMOS_V9_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define GMOS_V9_EXPORT __attribute__((visibility("default")))
+#else
+#  define GMOS_V9_EXPORT
+#endif
 
 namespace {
 
@@ -194,11 +203,11 @@ struct DirGraph {
 
 extern "C" {
 
-__declspec(dllexport) int32_t gmos_v9_abi_version(void) {
+GMOS_V9_EXPORT int32_t gmos_v9_abi_version(void) {
     return GMOS_V9_ABI;
 }
 
-__declspec(dllexport) void* gmos_v9_encode_group(
+GMOS_V9_EXPORT void* gmos_v9_encode_group(
     int32_t nP_in, const int32_t* P_uniq,
     int32_t nV_in, const int32_t* ox_l, const int32_t* oy_l,
     const int32_t* u_l, const int32_t* v_l,
@@ -638,7 +647,7 @@ __declspec(dllexport) void* gmos_v9_encode_group(
     return out;
 }
 
-__declspec(dllexport) void gmos_v9_get_sizes(void* h, int32_t* sizes_out) {
+GMOS_V9_EXPORT void gmos_v9_get_sizes(void* h, int32_t* sizes_out) {
     auto* g = static_cast<GroupOut*>(h);
     sizes_out[0] = g->nT;
     sizes_out[1] = g->nP;
@@ -651,7 +660,7 @@ __declspec(dllexport) void gmos_v9_get_sizes(void* h, int32_t* sizes_out) {
     sizes_out[8] = static_cast<int32_t>(g->uv_edge_bits.size());
 }
 
-__declspec(dllexport) void gmos_v9_copy_out(
+GMOS_V9_EXPORT void gmos_v9_copy_out(
     void* h, uint8_t* opcodes, uint32_t* extra_idx, int32_t* p_res,
     uint8_t* n_bits, int32_t* n_rx, int32_t* n_ry,
     uint8_t* uv_bits, int32_t* uv_ru, int32_t* uv_rv)
@@ -668,12 +677,12 @@ __declspec(dllexport) void gmos_v9_copy_out(
     if (!g->uv_res_v.empty()) std::memcpy(uv_rv, g->uv_res_v.data(), g->uv_res_v.size() * 4);
 }
 
-__declspec(dllexport) void gmos_v9_free(void* h) {
+GMOS_V9_EXPORT void gmos_v9_free(void* h) {
     delete static_cast<GroupOut*>(h);
 }
 
 // Fast native decoder (used by model_stream/geometry.py and encoder.decode() — mirrors runtime.lua!)
-__declspec(dllexport) void* gmos_v9_decode_group(
+GMOS_V9_EXPORT void* gmos_v9_decode_group(
     int32_t nT, int32_t nP, int32_t nF, int32_t nUF,
     int32_t norm_mode, int32_t uv_free, double pos_q, double uv_q,
     int32_t nop, const uint8_t* op,
@@ -982,7 +991,7 @@ __declspec(dllexport) void* gmos_v9_decode_group(
     return out;
 }
 
-__declspec(dllexport) void gmos_v9_decode_copy(
+GMOS_V9_EXPORT void gmos_v9_decode_copy(
     void* h, float* pos_out, int32_t* tris_out, float* nrm_out, float* uv_out)
 {
     auto* d = static_cast<DecOut*>(h);
@@ -992,7 +1001,7 @@ __declspec(dllexport) void gmos_v9_decode_copy(
     if (uv_out && !d->uv.empty()) std::memcpy(uv_out, d->uv.data(), d->uv.size() * sizeof(float));
 }
 
-__declspec(dllexport) void gmos_v9_decode_free(void* h) {
+GMOS_V9_EXPORT void gmos_v9_decode_free(void* h) {
     delete static_cast<DecOut*>(h);
 }
 

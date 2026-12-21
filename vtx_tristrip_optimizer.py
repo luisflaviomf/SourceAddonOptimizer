@@ -438,17 +438,18 @@ class _Stripifier:
     def __init__(self, dll_path: Path) -> None:
         dll_path = dll_path.resolve()
         if not dll_path.is_file():
-            raise VtxOptimizeError(f"meshoptimizer stripifier DLL not found: {dll_path}")
-        actual_sha256 = hashlib.sha256(dll_path.read_bytes()).hexdigest().upper()
-        if actual_sha256 != STRIPIFIER_SHA256:
-            raise VtxOptimizeError(
-                "meshoptimizer stripifier SHA-256 does not match the GMod-tested build: "
-                f"expected={STRIPIFIER_SHA256}, actual={actual_sha256}, path={dll_path}"
-            )
+            raise VtxOptimizeError(f"meshoptimizer stripifier library not found: {dll_path}")
+        if dll_path.suffix.lower() == ".dll":
+            actual_sha256 = hashlib.sha256(dll_path.read_bytes()).hexdigest().upper()
+            if actual_sha256 != STRIPIFIER_SHA256:
+                raise VtxOptimizeError(
+                    "meshoptimizer stripifier SHA-256 does not match the GMod-tested build: "
+                    f"expected={STRIPIFIER_SHA256}, actual={actual_sha256}, path={dll_path}"
+                )
         try:
             self.dll = ctypes.CDLL(str(dll_path))
         except OSError as error:
-            raise VtxOptimizeError(f"could not load stripifier DLL {dll_path}: {error}") from error
+            raise VtxOptimizeError(f"could not load stripifier library {dll_path}: {error}") from error
         uint_pointer = ctypes.POINTER(ctypes.c_uint)
         self.dll.probe_stripify_bound.argtypes = [ctypes.c_size_t]
         self.dll.probe_stripify_bound.restype = ctypes.c_size_t

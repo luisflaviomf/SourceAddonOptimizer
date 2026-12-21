@@ -29,7 +29,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--files-from", default=None,
                     help="UTF-8 text file with one PNG path per line (relative to the addon or absolute); "
                          "default: every PNG of the addon")
-    ap.add_argument("--oxipng", default=None, help="oxipng.exe (default: the bundled one)")
+    ap.add_argument("--oxipng", default=None, help="path to oxipng binary (default: bundled or PATH)")
     args = ap.parse_args(argv)
 
     root = Path(args.addon).expanduser()
@@ -38,7 +38,7 @@ def main(argv: list[str]) -> int:
         return 2
     oxipng = Path(args.oxipng) if args.oxipng else find_oxipng()
     if oxipng is None or not oxipng.is_file():
-        print("[ERROR] oxipng.exe not found in the tool package; PNG files were not changed.", flush=True)
+        print("[ERROR] oxipng not found in the tool package or PATH; PNG files were not changed.", flush=True)
         return 2
     mode = args.mode or ("guarded_p256" if args.quality_guarded else "lossless")
     label = "quality-guarded P256 + lossless fallback" if mode == "guarded_p256" else "lossless recompression"

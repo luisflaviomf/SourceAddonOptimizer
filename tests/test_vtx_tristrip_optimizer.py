@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +18,12 @@ from vtx_tristrip_optimizer import (
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-STRIPIFIER_DLL = REPO_ROOT / "tools" / "vtx" / "meshopt_stripify.dll"
+_STRIPIFIER_NAME = (
+    "meshopt_stripify.dll"
+    if sys.platform.startswith("win")
+    else ("libmeshopt_stripify.dylib" if sys.platform == "darwin" else "libmeshopt_stripify.so")
+)
+STRIPIFIER_DLL = REPO_ROOT / "tools" / "vtx" / _STRIPIFIER_NAME
 
 
 def build_vtx_fixture() -> bytes:

@@ -31,10 +31,18 @@ def lua_proxy_names(roots, wanted) -> set[str]:
     if not wanted:
         return found
     for root in roots:
-        lua = Path(root) / "lua"
+        r = Path(root)
+        lua = r / "lua"
         if not lua.is_dir():
+            try:
+                lua = next((q for q in r.iterdir() if q.is_dir() and q.name.lower() == "lua"), None)
+            except OSError:
+                lua = None
+        if lua is None or not lua.is_dir():
             continue
-        for f in lua.rglob("*.lua"):
+        for f in lua.rglob("*"):
+            if not f.is_file() or f.suffix.lower() != ".lua":
+                continue
             try:
                 text = f.read_text(encoding="latin-1")
             except OSError:

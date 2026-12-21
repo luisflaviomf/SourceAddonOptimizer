@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .codec import (
+    DLL_NAME,
     PROFILES,
     WavInfo,
     available,
@@ -130,6 +131,29 @@ _LUA_DIRECT_PLAY_RX = re.compile(
 )
 
 
+def _find_subdir(parent: Path, name: str) -> Optional[Path]:
+    direct = parent / name
+    if direct.is_dir():
+        return direct
+    want = name.lower()
+    try:
+        for p in parent.iterdir():
+            if p.is_dir() and p.name.lower() == want:
+                return p
+    except OSError:
+        pass
+    return None
+
+
+def _find_subpath(root: Path, parts: tuple[str, ...]) -> Optional[Path]:
+    cur: Optional[Path] = root
+    for part in parts:
+        if cur is None:
+            return None
+        cur = _find_subdir(cur, part)
+    return cur
+
+
 def find_web_audio_protected_wavs(root: Path, siblings: Optional[list[Path]] = None) -> set[str]:
     """Port of AudioWebSafetyClassifier.cs + WebAudio Convolver/BASS PlayFile protection.
 
@@ -137,38 +161,32 @@ def find_web_audio_protected_wavs(root: Path, siblings: Optional[list[Path]] = N
     MUST remain untouched native uncompressed PCM in `sound/` (never GMOA-streamed or Vorbis-in-WAV).
     """
     root = Path(root)
-    sound_dir = root / "sound"
-    if not sound_dir.is_dir():
+    sound_dir = _find_subdir(root, "sound")
+    if sound_dir is None:
         return set()
 
-    protected: set[str] = set()
-    sound_root_resolved = sound_dir.resolve()
+    # Build a case-insensitive index of every .wav under sound/ once (essential on Linux)
+    wav_by_rel: set[str] = set()
+    for wp in sound_dir.rglob("*"):
+        if wp.is_file() and wp.suffix.lower() == ".wav":
+            wav_by_rel.add(wp.relative_to(sound_dir).as_posix().lower())
 
-    def _add_if_in_addon_sound(candidate: Path) -> None:
-        if not candidate.is_file():
-            return
-        try:
-            rel = candidate.resolve().relative_to(sound_root_resolved).as_posix().lower()
-            protected.add(rel)
-        except ValueError:
-            pass
+    protected: set[str] = set()
 
     # 1. Protected trees in this addon (exact AudioWebSafetyClassifier.cs trees + Glide WebAudio IRs)
-    for parts in _WEB_AUDIO_PROTECTED_TREES:
-        tree_dir = root.joinpath(*parts)
-        if tree_dir.is_dir():
-            for wp in tree_dir.rglob("*"):
-                if wp.is_file() and wp.suffix.lower() == ".wav":
-                    _add_if_in_addon_sound(wp)
+    protected_prefixes = tuple("/".join(parts[1:]).lower() + "/" for parts in _WEB_AUDIO_PROTECTED_TREES)
+    for rel in wav_by_rel:
+        if rel.startswith(protected_prefixes):
+            protected.add(rel)
 
     # 2. Any .wav referenced in data_static/glide/stream_presets/**/*.json (this addon + siblings)
     scan_roots = [root] + [Path(s) for s in (siblings or []) if s and Path(s).is_dir()]
     for sroot in scan_roots:
-        preset_root = sroot / "data_static" / "glide" / "stream_presets"
-        if not preset_root.is_dir():
+        preset_root = _find_subpath(sroot, ("data_static", "glide", "stream_presets"))
+        if preset_root is None:
             continue
-        for jp in preset_root.rglob("*.json"):
-            if not jp.is_file():
+        for jp in preset_root.rglob("*"):
+            if not jp.is_file() or jp.suffix.lower() != ".json":
                 continue
             try:
                 content = jp.read_text(encoding="utf-8", errors="ignore")
@@ -178,18 +196,15 @@ def find_web_audio_protected_wavs(root: Path, siblings: Optional[list[Path]] = N
                 raw_path = m.group(1).strip()
                 if not raw_path:
                     continue
-                norm = raw_path.replace("\\", "/").lstrip("/")
-                direct_cand = root / norm
-                if direct_cand.is_file():
-                    _add_if_in_addon_sound(direct_cand)
-                    continue
-                sound_cand = sound_dir / norm
-                if sound_cand.is_file():
-                    _add_if_in_addon_sound(sound_cand)
+                _, ref = _norm_sound_ref(raw_path)
+                if ref in wav_by_rel:
+                    protected.add(ref)
 
     # 3. Direct BASS sound.PlayFile / Glide StallHornSound / :AddLayer WAV literals in Lua
     for sroot in scan_roots:
-        for lp in sroot.rglob("*.lua"):
+        for lp in sroot.rglob("*"):
+            if not lp.is_file() or lp.suffix.lower() != ".lua":
+                continue
             if lp.name.lower().startswith("!gmoa_"):
                 continue
             try:
@@ -201,9 +216,8 @@ def find_web_audio_protected_wavs(root: Path, siblings: Optional[list[Path]] = N
             clean = _strip_lua_comments(raw)
             for m in _LUA_DIRECT_PLAY_RX.finditer(clean):
                 _, ref = _norm_sound_ref(m.group(1))
-                cand = sound_dir / ref
-                if cand.is_file():
-                    _add_if_in_addon_sound(cand)
+                if ref in wav_by_rel:
+                    protected.add(ref)
 
     return protected
 
@@ -353,7 +367,7 @@ def _scan_lua_corpus(roots: list[Path]) -> dict:
     for root in roots:
         if not root or not Path(root).is_dir():
             continue
-        for p in sorted(Path(root).rglob("*.lua")):
+        for p in sorted(q for q in Path(root).rglob("*") if q.is_file() and q.suffix.lower() == ".lua"):
             name_l = p.name.lower()
             if name_l.startswith("!gmoa_"):
                 continue
@@ -560,11 +574,11 @@ def optimize_addon(
     if profile not in PROFILES:
         raise ValueError(f"Unknown audio profile {profile!r}; expected one of {sorted(PROFILES)}")
     if not available():
-        raise RuntimeError("gmoa_native.dll is unavailable; build native/gmoa_cpp/build.ps1 first")
+        raise RuntimeError(f"{DLL_NAME} is unavailable; build native/gmoa_cpp/build.ps1 or scripts/build_linux_native.sh first")
 
     p_cfg = PROFILES[profile]
     ff = find_ffmpeg(ffmpeg_exe)
-    sound_dir = root / "sound"
+    sound_dir = _find_subdir(root, "sound")
     slug_base = slug_for(root.name)
     ext, packed = _choose_stream_extension(root)
 
@@ -606,7 +620,7 @@ def optimize_addon(
     if (root / BLOB_DIR).exists():
         summary["skipped"] = "already streamed"
         return summary
-    if not sound_dir.is_dir():
+    if sound_dir is None or not sound_dir.is_dir():
         summary["skipped"] = "no sound directory"
         return summary
 

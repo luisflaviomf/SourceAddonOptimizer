@@ -217,8 +217,13 @@ def test_a_tool_that_changes_pixels_is_rejected(tmp_path):
         "for f in [a for a in sys.argv[1:] if a.lower().endswith('.png')]:\n"
         "    im = Image.open(f).convert('RGBA')\n"
         "    Image.new('RGBA', im.size, (1, 2, 3, 255)).save(f, optimize=True)\n", encoding="utf-8")
-    fake = tmp_path / "fake_oxipng.cmd"
-    fake.write_text(f'@"{sys.executable}" "{fake_py}" %*\r\n', encoding="utf-8")
+    if os.name == "nt":
+        fake = tmp_path / "fake_oxipng.cmd"
+        fake.write_text(f'@"{sys.executable}" "{fake_py}" %*\r\n', encoding="utf-8")
+    else:
+        fake = tmp_path / "fake_oxipng.sh"
+        fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8")
+        fake.chmod(0o755)
     addon, ref = _addon(tmp_path)
     before = {rel: (addon / rel).read_bytes() for rel in ref}
     lines = []

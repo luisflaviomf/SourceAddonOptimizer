@@ -148,7 +148,9 @@ def _param_caps(root: Path, caps: dict) -> dict:
     mat = next((q for q in root.iterdir() if q.is_dir() and q.name.lower() == "materials"), None)
     if mat is None:
         return out
-    for vmt in mat.rglob("*.vmt"):
+    for vmt in mat.rglob("*"):
+        if not vmt.is_file() or vmt.suffix.lower() != ".vmt":
+            continue
         m = res.material(vmt.relative_to(mat).with_suffix("").as_posix().lower())
         if m is None:
             continue
@@ -563,6 +565,87 @@ def _vtfcmd_encode_chain(vtfcmd: Path, pngs: list[tuple[Path, str]], workdir: Pa
     return out
 
 
+def _can_use_vtfcmd(vtfcmd: Path | None) -> bool:
+    """True when `vtfcmd` points to a runnable native VTFCmd binary on this platform."""
+    if vtfcmd is None:
+        return False
+    p = Path(vtfcmd)
+    if not p.is_file():
+        return False
+    if os.name != "nt":
+        if p.suffix.lower() == ".exe":
+            return False
+        return os.access(p, os.X_OK)
+    return True
+
+
+def _box_down2_rgba(arr: np.ndarray) -> np.ndarray:
+    """2x box reduction of an (h, w, 4) float64 RGBA image to (max(1, h//2), max(1, w//2), 4)."""
+    h, w = arr.shape[:2]
+    nh, nw = max(1, h // 2), max(1, w // 2)
+    if h >= 2 and w >= 2 and (h % 2 == 0) and (w % 2 == 0):
+        return 0.25 * (arr[0::2, 0::2] + arr[0::2, 1::2] + arr[1::2, 0::2] + arr[1::2, 1::2])
+    if h >= 2 and w == 1 and (h % 2 == 0):
+        return 0.5 * (arr[0::2] + arr[1::2])
+    if w >= 2 and h == 1 and (w % 2 == 0):
+        return 0.5 * (arr[:, 0::2] + arr[:, 1::2])
+    chans = [
+        np.asarray(
+            Image.fromarray(np.ascontiguousarray(arr[..., c], dtype=np.float32), "F").resize((nw, nh), Image.BOX),
+            dtype=np.float64,
+        )
+        for c in range(arr.shape[2])
+    ]
+    return np.stack(chans, axis=2)
+
+
+def _encode_bc_level(rgba: np.ndarray, fmt: str) -> bytes:
+    """Encode an (h, w, 4) float64 RGBA image (0..255) into DXT1 or DXT5 block bytes."""
+    from texture_stream.codec import blocks, lua_alpha, lua_dxt1
+    h, w = rgba.shape[:2]
+    cb = lua_dxt1(blocks(rgba[..., :3], w, h))
+    if fmt == "DXT5":
+        ab = lua_alpha(blocks(rgba[..., 3:4], w, h)[..., 0])
+        return np.concatenate([ab, cb], axis=1).tobytes()
+    return cb.tobytes()
+
+
+def _native_dxt_encode(pngs: list[tuple[Path, str]], jobs: int = 1) -> dict[Path, bytes]:
+    """Built-in NumPy DXT1/DXT5 encoder used when VTFCmd is unavailable (e.g. Linux)."""
+    if not pngs:
+        return {}
+
+    def encode_one(pair: tuple[Path, str]) -> tuple[Path, bytes]:
+        p, fmt = pair
+        rgba = np.asarray(Image.open(p).convert("RGBA"), dtype=np.float64)
+        return p, _encode_bc_level(rgba, fmt)
+
+    if jobs > 1 and len(pngs) > 1:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(pngs))) as pool:
+            return dict(pool.map(encode_one, pngs))
+    return dict(encode_one(pair) for pair in pngs)
+
+
+def _native_dxt_encode_chain(pngs: list[tuple[Path, str]], jobs: int = 1) -> dict[Path, list[bytes]]:
+    """Built-in NumPy DXT1/DXT5 encoder with box-filtered mip chain down to 1x1 (VTFCmd fallback)."""
+    if not pngs:
+        return {}
+
+    def encode_one(pair: tuple[Path, str]) -> tuple[Path, list[bytes]]:
+        p, fmt = pair
+        cur = np.asarray(Image.open(p).convert("RGBA"), dtype=np.float64)
+        levels = [_encode_bc_level(cur, fmt)]
+        while cur.shape[0] > 1 or cur.shape[1] > 1:
+            cur = _box_down2_rgba(cur)
+            levels.append(_encode_bc_level(cur, fmt))
+        return p, levels
+
+    if jobs > 1 and len(pngs) > 1:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(pngs))) as pool:
+            return dict(pool.map(encode_one, pngs))
+    return dict(encode_one(pair) for pair in pngs)
+
+
 def lanczos_down(H: np.ndarray, factor: int) -> np.ndarray:
     """Per-channel Lanczos reduction of the level-0 image (low-pass: no aliasing of fine patterns)."""
     h, w = H.shape[0] // factor, H.shape[1] // factor
@@ -779,8 +862,8 @@ def _repair_single_mip_nolod(root: Path) -> int:
     return repaired
 
 
-def run(root: Path, vtfcmd: Path, profile: str = "q50", jobs: int = 4, report_path: Path | None = None,
-        method: str = "lanczos", encode_jobs: int | None = None) -> dict:
+def run(root: Path, vtfcmd: Path | None = None, profile: str = "q50", jobs: int = 4,
+        report_path: Path | None = None, method: str = "lanczos", encode_jobs: int | None = None) -> dict:
     """`jobs`: worker processes of the analysis and of the image preparation, and writer threads.
     `encode_jobs`: VTFCmd processes at a time (default: every logical CPU but two; each VTFCmd is
     single-threaded and light on memory)."""
@@ -863,23 +946,31 @@ def run(root: Path, vtfcmd: Path, profile: str = "q50", jobs: int = 4, report_pa
         report["after"] += stream["blobs"] + stream["runtime"]
         report["stream"] = stream
     if report_path:
-        Path(report_path).write_text(json.dumps(report, indent=1), encoding="utf-8")
-        _emit("REPORT", report_path)
+        rp = Path(report_path)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(json.dumps(report, indent=1), encoding="utf-8")
+        _emit("REPORT", rp)
     return report
 
 
-def _finish(entries: list, vtfcmd: Path, workdir: Path, jobs: int, encode_jobs: int, lock) -> None:
-    """VTFCmd for the entries that carry a new top level, then the file of every entry."""
+def _finish(entries: list, vtfcmd: Path | None, workdir: Path, jobs: int, encode_jobs: int, lock) -> None:
+    """Encode the entries that carry a new top level (VTFCmd when available, built-in NumPy DXT fallback
+    on Linux / when VTFCmd is omitted), then write the file of every entry."""
     if not entries:
         return
-    workdir.mkdir()
+    workdir.mkdir(exist_ok=True)
     fmt_name = {13: "DXT1", 15: "DXT5"}
-    encoded = _vtfcmd_encode(vtfcmd, [(png, fmt_name[item.out_fmt]) for item, _, png in entries
-                                      if isinstance(png, Path)]
-                             + [(png[1], fmt_name[item.out_fmt]) for item, _, png in entries
-                                if isinstance(png, tuple) and png[0] == "alone"], workdir, encode_jobs)
-    chains = _vtfcmd_encode_chain(vtfcmd, [(png[1], fmt_name[item.out_fmt]) for item, _, png in entries
-                                           if isinstance(png, tuple) and png[0] == "chain"], workdir, encode_jobs)
+    single_pngs = ([(png, fmt_name[item.out_fmt]) for item, _, png in entries if isinstance(png, Path)]
+                   + [(png[1], fmt_name[item.out_fmt]) for item, _, png in entries
+                      if isinstance(png, tuple) and png[0] == "alone"])
+    chain_pngs = [(png[1], fmt_name[item.out_fmt]) for item, _, png in entries
+                  if isinstance(png, tuple) and png[0] == "chain"]
+    if _can_use_vtfcmd(vtfcmd):
+        encoded = _vtfcmd_encode(Path(vtfcmd), single_pngs, workdir, encode_jobs)
+        chains = _vtfcmd_encode_chain(Path(vtfcmd), chain_pngs, workdir, encode_jobs)
+    else:
+        encoded = _native_dxt_encode(single_pngs, encode_jobs)
+        chains = _native_dxt_encode_chain(chain_pngs, encode_jobs)
     written = [0]
 
     def write(entry):
@@ -928,7 +1019,8 @@ def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="texscreen")
     ap.add_argument("addon")
-    ap.add_argument("--vtfcmd", required=True)
+    ap.add_argument("--vtfcmd", default=None,
+                    help="Path to VTFCmd.exe (optional; uses built-in DXT encoder when absent or on Linux)")
     ap.add_argument("--profile", choices=sorted(PROFILES), default="q50")
     ap.add_argument("--method", choices=["lanczos", "solver"], default="lanczos")
     ap.add_argument("--jobs", type=int, default=0, help="analysis processes and image threads (0 = automatic)")
@@ -943,7 +1035,8 @@ def main(argv=None) -> int:
         # each analysis process peaked around 0.35 GB on the test bench (2.6 GB with 8 on the LVS cars pack)
         from .jobs import auto_jobs
         jobs = auto_jobs(0.6)
-    report = run(root, Path(args.vtfcmd), args.profile, jobs, Path(args.report), args.method)
+    vtfcmd = Path(args.vtfcmd) if args.vtfcmd else None
+    report = run(root, vtfcmd, args.profile, jobs, Path(args.report), args.method)
     print(f"texscreen: {report['before']:,} -> {report['after']:,} bytes; fallback {len(report['fallback'])}", flush=True)
     return 0
 

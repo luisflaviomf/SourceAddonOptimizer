@@ -36,10 +36,22 @@ SIZED_ENTITIES = {b"infodecal": b"texture", b"env_sprite": b"model", b"env_sprit
                   b"env_glow": b"model"}
 
 
+def _find_subdir(parent: Path, name: str) -> Path | None:
+    direct = parent / name
+    if direct.is_dir():
+        return direct
+    want = name.lower()
+    try:
+        return next((q for q in parent.iterdir() if q.is_dir() and q.name.lower() == want), None)
+    except OSError:
+        return None
+
+
 def map_bsps(root: Path) -> list[Path]:
     """The maps whose materials live in root: root/maps/*.bsp and, for a staged pakfile, its source map."""
     root = Path(root)
-    found = sorted((root / "maps").glob("*.bsp")) if (root / "maps").is_dir() else []
+    maps_dir = _find_subdir(root, "maps")
+    found = sorted(p for p in maps_dir.iterdir() if p.is_file() and p.suffix.lower() == ".bsp") if maps_dir else []
     manifest = root.parent / "stage_manifest.json"
     if manifest.is_file():
         try:
@@ -102,10 +114,11 @@ class _Materials:
     def __init__(self, root: Path, vmts: dict[str, str]):
         self.vmts = vmts
         self.disk = {}
-        mat = Path(root) / "materials"
-        if mat.is_dir():
-            for p in mat.rglob("*.vmt"):
-                self.disk.setdefault(p.relative_to(mat).as_posix().lower()[:-4], p)
+        mat = _find_subdir(Path(root), "materials")
+        if mat is not None:
+            for p in mat.rglob("*"):
+                if p.is_file() and p.suffix.lower() == ".vmt":
+                    self.disk.setdefault(p.relative_to(mat).as_posix().lower()[:-4], p)
 
     def text(self, name: str) -> str | None:
         if name in self.vmts:

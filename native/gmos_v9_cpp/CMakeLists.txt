@@ -13,8 +13,11 @@ else()
     target_compile_options(gmos_v9_native PRIVATE -O3 -Wall -Wextra)
 endif()
 
+if(WIN32)
+    set_target_properties(gmos_v9_native PROPERTIES PREFIX "")
+endif()
+
 set_target_properties(gmos_v9_native PROPERTIES
-    PREFIX ""
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/models"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/models"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/models"

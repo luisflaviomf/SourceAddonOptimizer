@@ -247,6 +247,11 @@ class MaterialResolver:
         for root in self.roots:
             mat = root / "materials"
             if not mat.is_dir():
+                try:
+                    mat = next((q for q in root.iterdir() if q.is_dir() and q.name.lower() == "materials"), None)
+                except OSError:
+                    mat = None
+            if mat is None or not mat.is_dir():
                 continue
             for p in mat.rglob("*"):
                 if p.suffix.lower() in (".vmt", ".vtf") and p.is_file():

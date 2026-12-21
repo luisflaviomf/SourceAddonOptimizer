@@ -147,6 +147,17 @@ _vcache_dll = None
 
 
 def _strip_dll_path(name: str = "meshopt_stripify.dll") -> Path:
+    if sys.platform == "win32":
+        names = (name,)
+    else:
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        stem = name[:-4] if name.lower().endswith(".dll") else name
+        if stem.endswith(ext):
+            names = (stem,)
+        elif stem.startswith("lib"):
+            names = (f"{stem}{ext}", f"{stem[3:]}{ext}")
+        else:
+            names = (f"lib{stem}{ext}", f"{stem}{ext}")
     roots = []
     if getattr(sys, "frozen", False):
         roots.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)))
@@ -154,10 +165,11 @@ def _strip_dll_path(name: str = "meshopt_stripify.dll") -> Path:
     repo = Path(__file__).resolve().parents[1]
     roots += [repo / "tools" / "vtx", repo]
     for root in roots:
-        for p in (root / name, root / "tools" / "vtx" / name):
-            if p.is_file():
-                return p
-    raise FileNotFoundError(f"{name} not found (tools/vtx)")
+        for cand in names:
+            for p in (root / cand, root / "tools" / "vtx" / cand):
+                if p.is_file():
+                    return p
+    raise FileNotFoundError(f"{names[0]} not found (tools/vtx)")
 
 
 def strip_order(tris: np.ndarray, nverts: int) -> np.ndarray:

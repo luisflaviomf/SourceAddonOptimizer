@@ -18,24 +18,35 @@ _DLL = None
 _LOADED = False
 
 
+def _lib_names() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("gmot_v3_native.dll",)
+    if sys.platform == "darwin":
+        return ("libgmot_v3_native.dylib", "gmot_v3_native.dylib")
+    return ("libgmot_v3_native.so", "gmot_v3_native.so")
+
+
 def find_dll() -> Path | None:
-    env = os.environ.get("GMOT_V3_DLL")
+    env = os.environ.get("GMOT_V3_DLL") or os.environ.get("GMOT_V3_LIB")
     if env and Path(env).is_file():
         return Path(env)
+    names = _lib_names()
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
         meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-        candidates += [
-            meipass / "tools" / "textures" / "gmot_v3_native.dll",
-            meipass / "gmot_v3_native.dll",
-            Path(sys.executable).parent / "tools" / "textures" / "gmot_v3_native.dll",
-        ]
+        for name in names:
+            candidates += [
+                meipass / "tools" / "textures" / name,
+                meipass / name,
+                Path(sys.executable).parent / "tools" / "textures" / name,
+            ]
     repo = Path(__file__).resolve().parents[1]
-    candidates += [
-        repo / "tools" / "textures" / "gmot_v3_native.dll",
-        repo / "native" / "gmot_v3_cpp" / "build" / "gmot_v3_native.dll",
-        repo / "native" / "gmot_v3_cpp" / "build" / "Release" / "gmot_v3_native.dll",
-    ]
+    for name in names:
+        candidates += [
+            repo / "tools" / "textures" / name,
+            repo / "native" / "gmot_v3_cpp" / "build" / name,
+            repo / "native" / "gmot_v3_cpp" / "build" / "Release" / name,
+        ]
     for path in candidates:
         if path.is_file():
             return path

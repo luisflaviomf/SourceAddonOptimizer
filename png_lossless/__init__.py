@@ -96,14 +96,20 @@ def find_oxipng() -> Path | None:
     env = os.environ.get("OXIPNG_EXE")
     if env and Path(env).is_file():
         return Path(env)
+    exe_name = "oxipng.exe" if sys.platform == "win32" else "oxipng"
     roots = []
     if getattr(sys, "frozen", False):
         roots.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)))
     repo = Path(__file__).resolve().parents[1]
     roots += [repo / "tools" / "oxipng", repo]
+    if sys.platform != "win32":
+        roots.append(Path.home() / "gmod-optimizer" / "bin")
     for r in roots:
-        if (r / "oxipng.exe").is_file():
-            return r / "oxipng.exe"
+        if (r / exe_name).is_file():
+            return r / exe_name
+    which = shutil.which(exe_name) or shutil.which("oxipng")
+    if which and Path(which).is_file():
+        return Path(which)
     return None
 
 

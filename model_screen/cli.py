@@ -31,6 +31,20 @@ DONE = ">>> DONE ({i}/{n}) {path}"
 _RESOLVERS: dict = {}
 
 
+def _find_subdir(parent: Path, name: str) -> Path | None:
+    direct = parent / name
+    if direct.is_dir():
+        return direct
+    want = name.lower()
+    try:
+        for p in parent.iterdir():
+            if p.is_dir() and p.name.lower() == want:
+                return p
+    except OSError:
+        pass
+    return None
+
+
 def _sibling_roots(addon_root: str, folder: str = "materials") -> list[Path]:
     """Other addons next to this one (e.g. lvs_framework beside lvs_cars_pack) that have `folder`:
     models often use materials (and Lua) another addon ships. Our own outputs (<addon><suffix>,
@@ -41,7 +55,7 @@ def _sibling_roots(addon_root: str, folder: str = "materials") -> list[Path]:
     try:
         for d in sorted(src.parent.iterdir(), key=lambda q: q.name.lower()):
             if d.is_dir() and d != src and not d.name.lower().startswith(src.name.lower()) \
-                    and (d / folder).is_dir() and not packing.copies_of_each_other(src, d):
+                    and _find_subdir(d, folder) is not None and not packing.copies_of_each_other(src, d):
                 out.append(d)
     except OSError:
         pass
@@ -253,10 +267,19 @@ def _dll(name_dir: str, name: str) -> Path:
         roots.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)))
     repo = Path(__file__).resolve().parents[1]
     roots += [repo / "tools" / name_dir, repo]
+    if sys.platform.startswith("win"):
+        names = (name,)
+    elif name.lower().endswith(".dll"):
+        stem = name[:-4]
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        names = (f"lib{stem}{ext}", f"{stem}{ext}", name)
+    else:
+        names = (name,)
     for r in roots:
-        if (r / name).is_file():
-            return r / name
-    raise FileNotFoundError(name)
+        for cand in names:
+            if (r / cand).is_file():
+                return r / cand
+    raise FileNotFoundError(names[0])
 
 
 def main(argv: list[str]) -> int:
@@ -272,7 +295,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--overwrite", action="store_true", help="replace an existing output folder")
     args = ap.parse_args(argv)
     src = Path(args.addon).resolve()
-    if not (src / "models").is_dir():
+    src_models = _find_subdir(src, "models")
+    if src_models is None:
         print(f"[ERROR] no models folder in {src} (select one addon folder that contains models/)", flush=True)
         return 2
     out = src if args.in_place else src.parent / (src.name + args.suffix)
@@ -290,14 +314,16 @@ def main(argv: list[str]) -> int:
             shutil.rmtree(out)
         # models/ first (needed now). Everything else is copied in the background while the models
         # are simplified; the material lookups read the source, which holds the same bytes.
-        models_dir = next(p.name for p in src.iterdir() if p.is_dir() and p.name.lower() == "models")
+        models_dir = src_models.name
         out.mkdir(parents=True)
         _copy_tree(src / models_dir, out / models_dir)
         copier = ThreadPoolExecutor(max_workers=1)
         rest = copier.submit(_copy_tree, src, out, 4, (models_dir,))
-    models = sorted(p for p in (out / "models").rglob("*.mdl")
-                    if Path(str(p.with_suffix("")) + ".dx90.vtx").exists() and p.with_suffix(".vvd").exists())
-    bytes_before = sum(p.stat().st_size for p in (out / "models").rglob("*") if p.is_file())
+    out_models = _find_subdir(out, "models") or (out / "models")
+    models = sorted(p for p in out_models.rglob("*")
+                    if p.is_file() and p.suffix.lower() == ".mdl"
+                    and Path(str(p.with_suffix("")) + ".dx90.vtx").exists() and p.with_suffix(".vvd").exists())
+    bytes_before = sum(p.stat().st_size for p in out_models.rglob("*") if p.is_file())
     from .simplify import PROFILES as _P
     copy_only = _P[args.profile].engine == "copy"
     if copy_only:
@@ -409,22 +435,22 @@ def main(argv: list[str]) -> int:
         print("== Step 3/3: Packaging ==", flush=True)
         # the PC game only reads .dx90.vtx; .xbox.vtx is the original Xbox variant some old packs still ship
         print("== Packaging: Remove obsolete dx80/sw/xbox vtx ==", flush=True)
-        for pat in ("*.dx80.vtx", "*.sw.vtx", "*.xbox.vtx"):
-            for p in (out / "models").rglob(pat):
+        for p in out_models.rglob("*"):
+            if p.is_file() and p.name.lower().endswith((".dx80.vtx", ".sw.vtx", ".xbox.vtx")):
                 p.unlink(missing_ok=True)
         print("== Packaging: VVD engine-exact normals ==", flush=True)
         import vvd_engine_exact
-        vvd_engine_exact.optimize_tree(out / "models", report_path=work / "logs" / "vvd_engine_exact_summary.json",
+        vvd_engine_exact.optimize_tree(out_models, report_path=work / "logs" / "vvd_engine_exact_summary.json",
                                        executor=ex)
         print("== Packaging: VTX TRI_STRIP exact-topology compression ==", flush=True)
         try:
             import vtx_tristrip_optimizer
-            vtx_tristrip_optimizer.optimize_tree(out / "models", _dll("vtx", "meshopt_stripify.dll"),
+            vtx_tristrip_optimizer.optimize_tree(out_models, _dll("vtx", "meshopt_stripify.dll"),
                                                  report_path=work / "logs" / "vtx_tristrip_summary.json",
                                                  executor=ex)
         except Exception as exc:  # strips are optional: files stay as written
             print(f"[WARN] VTX strips skipped: {exc}", flush=True)
-    bytes_after = sum(p.stat().st_size for p in (out / "models").rglob("*") if p.is_file())
+    bytes_after = sum(p.stat().st_size for p in out_models.rglob("*") if p.is_file())
     stream_bytes = sum(r.get("stream_bytes", 0) for r in rows if r.get("ok"))
     report = {"profile": args.profile, "models": n, "failed": sum(1 for r in rows if not r["ok"]),
               "models_bytes_before": bytes_before, "models_bytes_after": bytes_after,

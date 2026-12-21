@@ -660,5 +660,40 @@ def test_repair_single_mip_nolod_fixes_unflagged_kept_vtfs_outside_exact(tmp_pat
     assert _repair_single_mip_nolod(addon) == 0
 
 
+def test_builtin_dxt_fallback_runs_without_vtfcmd(tmp_path):
+    """Cross-platform (Linux / no VTFCmd): run(..., vtfcmd=None) reduces DXT1, DXT5, NOMIP, and uncompressed VTFs."""
+    root = _material_only_addon(tmp_path, np.random.default_rng(21))
+    # Build a valid uncompressed RGBA8888 texture with full mip chain (exercises the "chain" fallback path)
+    rng = np.random.default_rng(22)
+    mips = 7  # 64 -> 1
+    hdr = bytearray(80)
+    hdr[0:4] = b"VTF\0"
+    struct.pack_into("<3I", hdr, 4, 7, 2, 80)
+    struct.pack_into("<HHIHH", hdr, 16, 64, 64, 0, 1, 0)
+    struct.pack_into("<f", hdr, 48, 1.0)
+    struct.pack_into("<iBiBB", hdr, 52, 0, mips, -1, 0, 0)
+    struct.pack_into("<H", hdr, 63, 1)
+    uncomp_data = b"".join(
+        rng.integers(0, 256, size=image_bytes(0, max(1, 64 >> lv), max(1, 64 >> lv)), dtype=np.uint8).tobytes()
+        for lv in reversed(range(mips))
+    )
+    (root / "materials/models/texlab_test/uncomp.vtf").write_bytes(bytes(hdr) + uncomp_data)
+    before = {p.name: p.stat().st_size for p in root.rglob("*.vtf")}
+    report = run(root, None, "q50", jobs=2, report_path=tmp_path / "nested" / "report.json")
+    assert (tmp_path / "nested" / "report.json").is_file()
+    assert report["after"] < report["before"]
+    for name in ("opaque.vtf", "plain.vtf", "masked.vtf", "nomip.vtf", "uncomp.vtf"):
+        p = root / "materials/models/texlab_test" / name
+        v = read_vtf(p)
+        assert v.width == 32 and v.height == 32 and p.stat().st_size < before[name], name
+    assert read_vtf(root / "materials/models/texlab_test/masked.vtf").fmt == 15
+    assert read_vtf(root / "materials/models/texlab_test/plain.vtf").fmt == 13
+    uncomp = read_vtf(root / "materials/models/texlab_test/uncomp.vtf")
+    assert uncomp.fmt in (13, 15) and uncomp.mip_count == 6
+    nomip = read_vtf(root / "materials/models/texlab_test/nomip.vtf")
+    assert nomip.mip_count == 1 and (nomip.flags & 0x300) == 0x300
+
+
+
 
 

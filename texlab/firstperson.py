@@ -32,13 +32,26 @@ def focal_ratio() -> float:
     return math.tan(math.radians(WORLD_FOV_43) / 2.0) / math.tan(math.radians(VIEW_FOV_43) / 2.0)
 
 
+def _find_subdir(parent: Path, name: str) -> Path | None:
+    direct = parent / name
+    if direct.is_dir():
+        return direct
+    want = name.lower()
+    try:
+        return next((q for q in parent.iterdir() if q.is_dir() and q.name.lower() == want), None)
+    except OSError:
+        return None
+
+
 def classify(addon_root: Path) -> dict[str, str]:
     """{model path relative to the addon, lower case: "eye" | "near"} for the first-person models."""
     addon_root = Path(addon_root)
     out: dict[str, str] = {}
-    lua = addon_root / "lua"
-    if lua.is_dir():
-        for f in lua.rglob("*.lua"):
+    lua = _find_subdir(addon_root, "lua")
+    if lua is not None:
+        for f in lua.rglob("*"):
+            if not f.is_file() or f.suffix.lower() != ".lua":
+                continue
             try:
                 text = f.read_text(encoding="latin-1")
             except OSError:
@@ -52,9 +65,11 @@ def classify(addon_root: Path) -> dict[str, str]:
                     rel = m.group(1).replace("\\", "/").lower()
                     if rel not in out:
                         out[rel] = "near"
-    models = addon_root / "models"
-    if models.is_dir():
-        for mdl in models.rglob("*.mdl"):
+    models = _find_subdir(addon_root, "models")
+    if models is not None:
+        for mdl in models.rglob("*"):
+            if not mdl.is_file() or mdl.suffix.lower() != ".mdl":
+                continue
             rel = mdl.relative_to(addon_root).as_posix().lower()
             if rel in out:
                 continue

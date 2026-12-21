@@ -21,7 +21,11 @@ from pathlib import Path
 from typing import Optional
 
 ABI_VERSION = 1
-DLL_NAME = "gmoa_native.dll"
+DLL_NAME = (
+    "gmoa_native.dll"
+    if sys.platform == "win32"
+    else ("libgmoa_native.dylib" if sys.platform == "darwin" else "libgmoa_native.so")
+)
 VALID_SOURCE_RATES = (11025, 22050, 44100)
 
 # Profile presets benchmarked across all 411 LVS WAVs (see PHASE1_AUDIO_REPORT.md)
@@ -131,20 +135,33 @@ _loaded = False
 _loaded_path: Optional[Path] = None
 
 
+def _lib_names() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("gmoa_native.dll",)
+    if sys.platform == "darwin":
+        return ("libgmoa_native.dylib", "gmoa_native.dylib")
+    return ("libgmoa_native.so", "gmoa_native.so")
+
+
 def _dll_candidates():
-    env_path = os.environ.get("GMOA_DLL_PATH")
+    env_path = os.environ.get("GMOA_DLL_PATH") or os.environ.get("GMOA_LIB_PATH")
     if env_path:
         yield Path(env_path)
+    names = _lib_names()
     if getattr(sys, "frozen", False):
         meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-        yield meipass / DLL_NAME
-        yield meipass / "tools" / "audio" / DLL_NAME
         exe_dir = Path(sys.executable).parent
-        yield exe_dir / DLL_NAME
-        yield exe_dir / "tools" / "audio" / DLL_NAME
+        for name in names:
+            yield meipass / name
+            yield meipass / "tools" / "audio" / name
+            yield exe_dir / name
+            yield exe_dir / "tools" / "audio" / name
     repo_root = Path(__file__).resolve().parents[1]
-    yield repo_root / "tools" / "audio" / DLL_NAME
-    yield repo_root / "tools" / "native" / DLL_NAME
+    for name in names:
+        yield repo_root / "tools" / "audio" / name
+        yield repo_root / "tools" / "native" / name
+        if sys.platform != "win32":
+            yield repo_root / "native" / "gmoa_cpp" / "build" / name
 
 
 def lib():
@@ -250,10 +267,17 @@ def find_ffmpeg(explicit: Optional[str] = None) -> Optional[str]:
     if env_ff and Path(env_ff).is_file():
         return env_ff
     repo_root = Path(__file__).resolve().parents[1]
-    for cand in (
-        repo_root / "tools" / "ffmpeg" / "ffmpeg.exe",
-        repo_root / "GmodAddonCompressor-master" / "GmodAddonCompressor" / "Resources" / "ffmpeg.exe",
-    ):
+    if sys.platform == "win32":
+        cands = (
+            repo_root / "tools" / "ffmpeg" / "ffmpeg.exe",
+            repo_root / "GmodAddonCompressor-master" / "GmodAddonCompressor" / "Resources" / "ffmpeg.exe",
+        )
+    else:
+        cands = (
+            repo_root / "tools" / "ffmpeg" / "ffmpeg",
+            Path.home() / "gmod-optimizer" / "bin" / "ffmpeg",
+        )
+    for cand in cands:
         if cand.is_file():
             return str(cand)
     return shutil.which("ffmpeg")

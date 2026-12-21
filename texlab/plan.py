@@ -16,12 +16,27 @@ from .vtf import TEXTUREFLAGS_ENVMAP, decode_level, image_bytes, read_vtf
 MIN_SIDE = 8
 
 
+def _materials_dir(root: Path) -> Path | None:
+    direct = Path(root) / "materials"
+    if direct.is_dir():
+        return direct
+    try:
+        return next((q for q in Path(root).iterdir() if q.is_dir() and q.name.lower() == "materials"), None)
+    except OSError:
+        return None
+
+
 def alpha_unused_refs(root: Path, extra_roots: list[Path]) -> set[str]:
     """Textures whose alpha no referencing material reads (every VMT in the addon is scanned)."""
+    mat = _materials_dir(root)
+    if mat is None:
+        return set()
     res = MaterialResolver([root] + list(extra_roots))
     verdict: dict[str, bool] = {}
-    for p in (root / "materials").rglob("*.vmt"):
-        m = res.material(p.relative_to(root / "materials").as_posix()[:-4])
+    for p in mat.rglob("*"):
+        if not p.is_file() or p.suffix.lower() != ".vmt":
+            continue
+        m = res.material(p.relative_to(mat).as_posix()[:-4])
         if not m:
             continue
         for param, ref in m.textures.items():
@@ -50,8 +65,9 @@ def make_plan(root: Path, extra_roots: list[Path], view: ViewModel, target: str 
     uses = collect_usage(root, extra_roots)
     unused_alpha = alpha_unused_refs(root, extra_roots)
     costs, info = [], {}
-    for p in sorted((root / "materials").rglob("*.vtf")):
-        ref = p.relative_to(root / "materials").as_posix()[:-4].lower()
+    mat = _materials_dir(root)
+    for p in sorted(q for q in mat.rglob("*") if q.is_file() and q.suffix.lower() == ".vtf") if mat else []:
+        ref = p.relative_to(mat).as_posix()[:-4].lower()
         v = read_vtf(p)
         fmt = v.fmt
         if v.fmt == 15 and v.frames == 1 and v.faces == 1 and (ref in unused_alpha or opaque_alpha(v)):
@@ -132,10 +148,15 @@ _COVERAGE_FLAGS = ("$alphatest", "$translucent", "$allowalphatocoverage", "$addi
 
 def alpha_coverage_refs(root: Path, extra_roots: list[Path]) -> set[str]:
     """Base textures whose alpha decides coverage/opacity (cutouts, glass): never reshape that alpha."""
+    mat = _materials_dir(root)
+    if mat is None:
+        return set()
     res = MaterialResolver([root] + list(extra_roots))
     out: set[str] = set()
-    for p in (root / "materials").rglob("*.vmt"):
-        m = res.material(p.relative_to(root / "materials").as_posix()[:-4])
+    for p in mat.rglob("*"):
+        if not p.is_file() or p.suffix.lower() != ".vmt":
+            continue
+        m = res.material(p.relative_to(mat).as_posix()[:-4])
         if m and any(m.flag(f) for f in _COVERAGE_FLAGS):
             for param in ("$basetexture", "$basetexture2"):
                 if param in m.textures:

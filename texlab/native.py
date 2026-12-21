@@ -18,7 +18,11 @@ from pathlib import Path
 import numpy as np
 
 ABI_VERSION = 7
-DLL_NAME = "gmo_native.dll"
+DLL_NAME = (
+    "gmo_native.dll"
+    if sys.platform == "win32"
+    else ("libgmo_native.dylib" if sys.platform == "darwin" else "libgmo_native.so")
+)
 
 _lock = threading.Lock()
 _lib = None
@@ -26,10 +30,23 @@ _loaded = False
 
 
 def _candidates():
+    env = os.environ.get("GMO_NATIVE_LIB") or os.environ.get("GMO_NATIVE_DLL")
+    if env:
+        yield Path(env)
+    names = (
+        ("gmo_native.dll",)
+        if sys.platform == "win32"
+        else (("libgmo_native.dylib", "gmo_native.dylib") if sys.platform == "darwin" else ("libgmo_native.so", "gmo_native.so"))
+    )
     if getattr(sys, "frozen", False):
-        yield Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / DLL_NAME
-        yield Path(sys.executable).parent / DLL_NAME
-    yield Path(__file__).resolve().parents[1] / "tools" / "native" / DLL_NAME
+        meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+        exe_dir = Path(sys.executable).parent
+        for name in names:
+            yield meipass / name
+            yield exe_dir / name
+    native_dir = Path(__file__).resolve().parents[1] / "tools" / "native"
+    for name in names:
+        yield native_dir / name
 
 
 def lib():

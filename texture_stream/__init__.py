@@ -350,8 +350,10 @@ EFFECT_SHADERS = {"sprite", "spritecard", "splinecard", "splinerope", "unlittwot
 
 def _texts(roots, pattern, binary=False) -> str:
     out = []
+    suffix = pattern[1:].lower() if pattern.startswith("*.") else None
     for root in roots:
-        for p in Path(root).rglob(pattern):
+        it = (p for p in Path(root).rglob("*") if p.is_file() and p.name.lower().endswith(suffix)) if suffix else Path(root).rglob(pattern)
+        for p in it:
             try:
                 data = p.read_bytes()
             except OSError:
@@ -512,8 +514,18 @@ def convert(
         "dedup_saved": 0, "delta_count": 0, "delta_saved": 0, "solid_packs": 0, "solid_saved": 0,
         "kept": {}, "rows": [],
     }
-    mat_dir = root / "materials"
-    if (root / BLOB_DIR).exists() or not mat_dir.is_dir():
+    def _find_dir(base: Path, name: str) -> Path | None:
+        direct = base / name
+        if direct.is_dir():
+            return direct
+        want = name.lower()
+        try:
+            return next((q for q in base.iterdir() if q.is_dir() and q.name.lower() == want), None)
+        except OSError:
+            return None
+
+    mat_dir = _find_dir(root, "materials")
+    if (root / BLOB_DIR).exists() or mat_dir is None:
         summary["skipped"] = "already streamed" if (root / BLOB_DIR).exists() else "no materials"
         return summary
     repair_vmt_under(root)
@@ -524,8 +536,9 @@ def convert(
     vmts = read_vmts(resolver)
     uses = alpha_uses(vmts, roots, resolver)
     ours = {}
-    for p in sorted(mat_dir.rglob("*.vtf")):
-        ours[p.relative_to(mat_dir).as_posix().lower()[:-4]] = p
+    for p in sorted(mat_dir.rglob("*")):
+        if p.is_file() and p.suffix.lower() == ".vtf":
+            ours[p.relative_to(mat_dir).as_posix().lower()[:-4]] = p
 
     from texlab.size_bound import size_bound_refs
     bound = size_bound_refs(root) & ours.keys()
@@ -544,13 +557,17 @@ def convert(
                     refs[tref].append((vref, param))
 
     model_tex = {}
-    for mdl in sorted((root / "models").rglob("*.mdl")) if (root / "models").is_dir() else []:
+    models_dir = _find_dir(root, "models")
+    own_mdls = sorted(p for p in models_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".mdl") if models_dir else []
+    for mdl in own_mdls:
         t = _model_textures(mdl, resolver) & ours.keys()
         if t:
             model_tex[mdl.relative_to(root).as_posix().lower()] = t
     for sib in siblings:
         sres = MaterialResolver([sib, root])
-        for mdl in sorted((Path(sib) / "models").rglob("*.mdl")):
+        sib_models = _find_dir(Path(sib), "models")
+        sib_mdls = sorted(p for p in sib_models.rglob("*") if p.is_file() and p.suffix.lower() == ".mdl") if sib_models else []
+        for mdl in sib_mdls:
             t = _model_textures(mdl, sres) & ours.keys()
             if t:
                 key = mdl.relative_to(sib).as_posix().lower()

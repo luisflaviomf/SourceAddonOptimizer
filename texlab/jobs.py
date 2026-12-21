@@ -11,23 +11,34 @@ import os
 
 
 def free_memory_gb() -> float | None:
-    """Memory a new process can still get: the free physical memory or what is left of the system's commit
-    limit, whichever is smaller (a machine with a small page file runs out of the second first). None when
-    it cannot be asked (not Windows)."""
-    try:
-        import ctypes
+    """Memory a new process can still get: on Windows, the free physical memory or what is left of the
+    system's commit limit (whichever is smaller); on Linux, MemAvailable from /proc/meminfo. None when
+    it cannot be asked."""
+    if os.name == "nt":
+        try:
+            import ctypes
 
-        class MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                        ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
-        st = MEMORYSTATUSEX()
-        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-            return min(st.ullAvailPhys, st.ullAvailPageFile) / 2 ** 30
-    except Exception:  # noqa: BLE001 - not Windows or no ctypes: CPU count only
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return min(st.ullAvailPhys, st.ullAvailPageFile) / 2 ** 30
+        except Exception:  # noqa: BLE001 - CPU count only
+            pass
+        return None
+    try:
+        with open("/proc/meminfo", encoding="ascii", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / (1024.0 * 1024.0)
+    except OSError:
         pass
     return None
 

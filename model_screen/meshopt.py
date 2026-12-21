@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from pathlib import Path
 
@@ -18,7 +19,15 @@ _lib = None
 
 
 def _dll_path() -> Path:
-    names = ("meshopt_simplify.dll",)
+    env = os.environ.get("MESHOPT_SIMPLIFY_LIB") or os.environ.get("MESHOPT_SIMPLIFY_DLL")
+    if env and Path(env).is_file():
+        return Path(env)
+    if sys.platform == "win32":
+        names = ("meshopt_simplify.dll",)
+    elif sys.platform == "darwin":
+        names = ("libmeshopt_simplify.dylib", "meshopt_simplify.dylib")
+    else:
+        names = ("libmeshopt_simplify.so", "meshopt_simplify.so")
     roots = []
     if getattr(sys, "frozen", False):
         roots.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)))
@@ -30,7 +39,7 @@ def _dll_path() -> Path:
             p = root / name
             if p.is_file():
                 return p
-    raise FileNotFoundError("meshopt_simplify.dll not found (tools/meshopt)")
+    raise FileNotFoundError(f"{names[0]} not found (tools/meshopt)")
 
 
 def _load():

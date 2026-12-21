@@ -175,7 +175,7 @@ def optimize_tree(models_root: Path, report_path: Path | None = None, jobs: int 
     results keep the sorted path order, so files and report match a sequential run."""
     summary = TreeSummary()
     rows = []
-    paths = sorted(Path(models_root).rglob("*.vvd"))
+    paths = sorted(p for p in Path(models_root).rglob("*") if p.is_file() and p.suffix.lower() == ".vvd")
     if executor is not None and len(paths) > 1:
         results = list(executor.map(_snap_file, [str(p) for p in paths], chunksize=1))
     elif jobs > 1 and len(paths) > 1:

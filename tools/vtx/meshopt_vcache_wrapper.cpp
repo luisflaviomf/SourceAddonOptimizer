@@ -4,6 +4,8 @@
 
 #if defined(_WIN32)
 #define VTX_EXPORT extern "C" __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define VTX_EXPORT extern "C" __attribute__((visibility("default")))
 #else
 #define VTX_EXPORT extern "C"
 #endif

@@ -1,11 +1,13 @@
-"""Loader and ctypes bindings for the GMOS v9 C++17 native engine (tools/models/gmos_v9_native.dll).
+"""Loader and ctypes bindings for the GMOS v9 C++17 native engine.
 
+Loads tools/models/gmos_v9_native.dll on Windows and tools/models/libgmos_v9_native.so on Linux.
 Zero imports from model_screen or texlab so model_stream.geometry stays lightweight.
-Resolves the DLL from both repo root (tools/models/) and PyInstaller _MEIPASS.
+Resolves the library from GMOS_V9_LIB/GMOS_V9_DLL, PyInstaller _MEIPASS, and repo tools/models/.
 """
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from pathlib import Path
 
@@ -15,25 +17,45 @@ EXPECTED_ABI = 1
 _DLL = None
 
 
+def _lib_names(name: str) -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return (name,)
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    stem = name[:-4] if name.lower().endswith(".dll") else name
+    if stem.endswith(ext):
+        return (stem,)
+    if stem.startswith("lib"):
+        return (f"{stem}{ext}", f"{stem[3:]}{ext}")
+    return (f"lib{stem}{ext}", f"{stem}{ext}")
+
+
 def dll_path(name: str = "gmos_v9_native.dll") -> Path:
+    env = os.environ.get("GMOS_V9_LIB") or os.environ.get("GMOS_V9_DLL")
+    if env and Path(env).is_file():
+        return Path(env)
+    names = _lib_names(name)
     roots = []
     if getattr(sys, "frozen", False):
         roots.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)))
         roots.append(Path(sys.executable).resolve().parent)
     repo = Path(__file__).resolve().parents[1]
     roots += [repo / "tools" / "models", repo]
+    if sys.platform != "win32":
+        roots.append(repo / "native" / "gmos_v9_cpp" / "build")
     for root in roots:
-        for p in (root / name, root / "tools" / "models" / name):
-            if p.is_file():
-                return p
-    raise FileNotFoundError(f"{name} not found (tools/models)")
+        for cand_name in names:
+            for p in (root / cand_name, root / "tools" / "models" / cand_name):
+                if p.is_file():
+                    return p
+    raise FileNotFoundError(f"{names[0]} not found (tools/models)")
 
 
 def load_v9():
     global _DLL
     if _DLL is not None:
         return _DLL
-    lib = ctypes.CDLL(str(dll_path()))
+    path = dll_path()
+    lib = ctypes.CDLL(str(path))
     i32 = ctypes.c_int32
     f64 = ctypes.c_double
     i32p = ctypes.POINTER(ctypes.c_int32)
@@ -45,7 +67,7 @@ def load_v9():
     lib.gmos_v9_abi_version.argtypes = []
     abi = int(lib.gmos_v9_abi_version())
     if abi != EXPECTED_ABI:
-        raise RuntimeError(f"gmos_v9_native.dll ABI mismatch: got {abi}, expected {EXPECTED_ABI}")
+        raise RuntimeError(f"{path.name} ABI mismatch: got {abi}, expected {EXPECTED_ABI}")
 
     lib.gmos_v9_encode_group.restype = ctypes.c_void_p
     lib.gmos_v9_encode_group.argtypes = [
