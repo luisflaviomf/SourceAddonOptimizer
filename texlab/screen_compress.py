@@ -84,14 +84,20 @@ STREAM_TARGETS = {"stream": 34.0, "stream_max": 31.0}
 # "max" (Maximo): at least 4x everywhere, $detail and lettering stop at 4x, no small/magnify guard.
 TEXT_NAMES = re.compile(r"badge|gauge|tacho|speedo|sign|decal|sticker|logo|emblem|plate|cluster|dial|"
                         r"license|livery|polic|polizei|text|txt|label|font|number|digital|clock|odo|warn|"
-                        r"cockpit|dash|interior|display|radio|screen",
+                        r"cockpit|dash|interior|display|radio|screen|charset|digit|stattrak|stattrack|meter|"
+                        r"scope|reticle|crosshair",
                         re.IGNORECASE)
+# Character faces, heads, eyes, mouths and teeth are inspected close-up: never downscale past 2x
+FACE_NAMES = re.compile(
+    r"(?:^|[/_-])(faces?|heads?|eyes?|eyeballs?|iris(?:es)?|pupils?|eyelids?|mouths?|teeth|tooth|brows?|eyebrows?|lash(?:es)?|nose|lips?)(?:$|[/_.-])",
+    re.IGNORECASE,
+)
 NORMAL_SUFFIX = re.compile(r"(_nm|_normal|_n|_bump|_ddn)$", re.IGNORECASE)
 # Selective resolution co-design for GMOT v3 (`stream` profile): sparse crisp gauges/badges/plates
 # whose fine text gets destroyed by 2x downscale (SSIM < 0.85) stay 1 mip sharper when <=1024px.
 CODESIGN_GAUGE_RE = re.compile(
     r"tacho|gauge|speedo|cluster|dial|odo|digital|clock|display|dash|badge|emblem|plate|license|"
-    r"logo|sign|label|font|hud|scope|reticle",
+    r"logo|sign|label|font|hud|scope|reticle|charset|digit|stattrak|stattrack|meter",
     re.IGNORECASE,
 )
 PROFILE_OPTIONS = {
@@ -136,6 +142,62 @@ NOLOD = 0x200
 
 
 _one_level_flags = one_level_flags
+
+
+_LUT_PARAMS = frozenset({"$lightwarptexture", "$phongwarptexture", "$fresnelwarptexture", "$ramptexture"})
+_EYE_SMALL_MAX_SIDE = 256
+
+
+def _vmt_safety_refs(root: Path) -> tuple[set[str], set[str], set[str]]:
+    """Scan VMTs under `root/materials` for texture safety guards:
+    - `exact_keep`: lighting LUTs ($lightwarptexture/$phongwarptexture/...), EyeRefract shader textures
+      ($iris/$corneatexture/$ambientoccltexture/$envmap), $corneatexture, and $decal/DecalModulate
+      $basetexture (whose pixel width sets world decal size = width * $decalscale). Never downscale
+      or DXT-convert.
+    - `eye_teeth_refs`: textures used by `eyes` or `teeth` shaders (never reduce/convert when <= 256px;
+      capped at max 1 drop when > 256px so bloated 1024px uncompressed eye textures stay sharp at 512px).
+    - `decal_refs`: subset of `exact_keep` that are decals (kept at original pixel size).
+    - `cel_shaded`: `$basetexture` on cel-shaded (`$lightwarptexture`) materials (capped at 1 drop so
+      flat anime outlines do not alias at 4x-8x)."""
+    from .materials import MaterialResolver
+    mat = next((q for q in root.iterdir() if q.is_dir() and q.name.lower() == "materials"), None)
+    if mat is None:
+        return set(), set(), set(), set()
+    res = MaterialResolver([root])
+    exact_keep: set[str] = set()
+    eye_teeth: set[str] = set()
+    decals: set[str] = set()
+    cel_shaded: set[str] = set()
+    for vmt in mat.rglob("*"):
+        if not vmt.is_file() or vmt.suffix.lower() != ".vmt":
+            continue
+        m = res.material(vmt.relative_to(mat).with_suffix("").as_posix().lower())
+        if m is None:
+            continue
+        sh = (m.shader or "").lower()
+        all_tex = m.all_textures()
+        if sh == "eyerefract":
+            for _k, ref in all_tex:
+                exact_keep.add(ref)
+        elif sh in ("eyes", "teeth"):
+            for _k, ref in all_tex:
+                eye_teeth.add(ref)
+        if sh == "decalmodulate" or m.flag("$decal"):
+            base = m.textures.get("$basetexture")
+            if base:
+                exact_keep.add(base)
+                decals.add(base)
+        has_lightwarp = False
+        for k, ref in all_tex:
+            if k in _LUT_PARAMS or k == "$corneatexture":
+                exact_keep.add(ref)
+            if k == "$lightwarptexture":
+                has_lightwarp = True
+        if has_lightwarp:
+            base = m.textures.get("$basetexture")
+            if base:
+                cel_shaded.add(base)
+    return exact_keep, eye_teeth, decals, cel_shaded
 
 
 def _param_caps(root: Path, caps: dict) -> dict:
@@ -271,6 +333,10 @@ def _plan_one(task) -> Item:
             magnify = (CLOSEST_DISTANCE, magnify[1], FP_MAGNIFY[0], FP_MAGNIFY[1])
     single_level = kind == "single" or (kind == "convert" and (v.mip_count < 2 or v.flags & NOMIP))
     nomip_cap = opts[6] if len(opts) > 6 else None
+    eye_small_guard = bool(opts[7]) if len(opts) > 7 else False
+    if eye_small_guard and max(v.width, v.height) <= _EYE_SMALL_MAX_SIDE:
+        item.action, item.reason = "keep", "eye_small"
+        return item
     if kind and v.flags & NOMIP and nomip_cap is not None:
         # an explicit NOMIP flag marks textures meant to stay sharp (gauges, labels): the lettering cap
         cap = min(cap if cap is not None else 99, int(nomip_cap))
@@ -385,8 +451,11 @@ def plan_addon(root: Path, profile: str = "q50", view: ViewModel | None = None, 
         caps = _param_caps(root, opts.get("caps") or {}) if opts else {}
         coverage = alpha_coverage_refs(root, [])
         # textures a map draws at their own pixel size (world $basetexture, infodecal, env_sprite): a smaller
-        # one repeats on the walls (texlab.size_bound)
+        # one repeats on the walls (texlab.size_bound); plus lighting LUTs, EyeRefract, and $decal textures
+        from .firstperson import character_models
         bound = size_bound_refs(root)
+        exact_keep, eye_teeth_refs, _decal_refs, cel_shaded_refs = _vmt_safety_refs(root)
+        char_mdls = character_models([root])
         if not scan:
             uses = {}
         else:
@@ -397,16 +466,23 @@ def plan_addon(root: Path, profile: str = "q50", view: ViewModel | None = None, 
             if not p.is_file() or p.suffix.lower() != ".vtf":
                 continue
             ref = p.relative_to(mat).as_posix()[:-4].lower()
-            task = (p, root, ref, threshold, view, _use_payload(uses.get(ref), view), ref in unused_alpha,
+            use = uses.get(ref)
+            task = (p, root, ref, threshold, view, _use_payload(use, view), ref in unused_alpha,
                     ref in coverage, need_map)
-            never_reduce = ref.startswith(NEVER_REDUCE) or ref in bound
+            never_reduce = ref.startswith(NEVER_REDUCE) or ref in bound or ref in exact_keep
             cutout = ref in coverage
-            if opts or never_reduce or cutout:
+            is_eye_teeth = ref in eye_teeth_refs
+            is_cel = ref in cel_shaded_refs
+            is_char_tex = bool(char_mdls and use is not None and any(m.lower() in char_mdls for m in use.models))
+            stem = ref.rsplit("/", 1)[-1]
+            is_face = bool(FACE_NAMES.search(ref))
+            if opts or never_reduce or cutout or is_eye_teeth or is_face or is_cel or is_char_tex:
                 o = opts or {}
                 cap = caps.get(ref)
-                stem = ref.rsplit("/", 1)[-1]
                 if o.get("text_cap") is not None and TEXT_NAMES.search(stem) and not NORMAL_SUFFIX.search(stem):
                     cap = min(cap if cap is not None else 99, int(o["text_cap"]))
+                if is_char_tex or is_face or is_eye_teeth or is_cel:
+                    cap = min(cap if cap is not None else 99, 1)
                 if o.get("max_drop") is not None:
                     cap = min(cap if cap is not None else 99, int(o["max_drop"]))
                 if cutout:
@@ -414,7 +490,7 @@ def plan_addon(root: Path, profile: str = "q50", view: ViewModel | None = None, 
                 if never_reduce:
                     cap = 0
                 task += ((o.get("max_energy_drop", MAX_DROP_BY_ENERGY), cap, o.get("magnify"), o.get("small_cap"),
-                          o.get("min_drop", 1), o.get("fallback", True), o.get("text_cap")),)
+                          o.get("min_drop", 1), o.get("fallback", True), o.get("text_cap"), is_eye_teeth),)
             tasks.append(task)
         if pool is not None and len(tasks) > 1:
             return list(pool.map(_plan_one, tasks, chunksize=1))

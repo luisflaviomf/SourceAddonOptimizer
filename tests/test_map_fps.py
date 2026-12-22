@@ -95,3 +95,53 @@ def test_custo_beneficio_converts_only_glows_with_nothing_near_them():
     assert out.split(b"}\n")[0].count(b'"rendermode" "5"') == 1    # the first one: nothing near it
     out_max, report_max = map_fps.plan_entities(ents, "max", _Contents(), props)
     assert report_max["sprites_glow_to_additive"] == 3
+
+
+def test_small_scale_glow_and_env_glow_respect_scaled_solid_clearance():
+    """Small indicator sprites (scale=0.2, ~6u radius) sitting 16u clear of a wall are safely converted in
+    balanced, while a small sprite only 4u from solid or near a prop stays kept. env_glow follows the same rule."""
+    ents = (b'{\n"classname" "env_sprite"\n"origin" "0 0 16"\n"rendermode" "9"\n"scale" "0.2"\n}\n'
+            b'{\n"classname" "env_sprite"\n"origin" "100 0 4"\n"rendermode" "9"\n"scale" "0.2"\n}\n'
+            b'{\n"classname" "env_glow"\n"origin" "200 0 100"\n"rendermode" "9"\n}\n\x00')
+    out, report = map_fps.plan_entities(ents, "balanced", _Contents(), ())
+    assert report["sprites_glow_to_additive"] == 2
+    assert report["sprites_kept_near_geometry"] == 1
+    blocks = out.split(b"}\n")
+    assert b'"rendermode" "5"' in blocks[0]
+    assert b'"rendermode" "9"' in blocks[1]
+    assert b'"rendermode" "5"' in blocks[2]
+
+
+def test_prop_origins_reads_valve_lzma_compressed_sprp_and_extracts_landmarks():
+    """prop_origins decompresses LZMA-compressed sprp game lumps (flags & 1) so balanced sprite clearance
+    still sees static props on already-compressed BSPs; extract_landmarks reports spawns and skyname."""
+    import struct
+
+    sprp_plain = (
+        struct.pack("<i", 1) + b"models/lamp.mdl".ljust(128, b"\x00")
+        + struct.pack("<i", 0)
+        + struct.pack("<i", 1) + struct.pack("<3f3fHHHBBiff3f", 500.0, 0.0, 100.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0, 0, 0)
+    )
+    sprp_lzma = bsp_repack.valve_lzma(sprp_plain)
+    ents = (
+        b'{\n"classname" "worldspawn"\n"skyname" "sky_day01_01"\n}\n'
+        b'{\n"classname" "info_player_start"\n"origin" "10 20 30"\n"angles" "0 90 0"\n}\n\x00'
+    )
+    base = bytearray(make_bsp({}, entities=ents))
+    L = bsp_repack.lumps(bytes(base))
+    # Replace lump 35 cleanly by appending a new game lump with flags=1 (compressed sprp)
+    g_start = len(base)
+    while g_start % 4:
+        base.append(0)
+        g_start += 1
+    g_hdr = struct.pack("<i", 1) + struct.pack("<iHHii", int.from_bytes(b"sprp", "big"), 1, 5, g_start + 20, len(sprp_plain))
+    base += g_hdr + sprp_lzma
+    struct.pack_into("<iiii", base, 8 + 35 * 16, g_start, len(g_hdr) + len(sprp_lzma), 0, 0)
+
+    data = bytes(base)
+    origins = map_fps.prop_origins(data, bsp_repack.lumps(data), ents)
+    assert origins == [(500.0, 0.0, 100.0)]
+    lm = map_fps.extract_landmarks(data)
+    assert lm["skyname"] == "sky_day01_01"
+    assert len(lm["spawns"]) == 1 and lm["spawns"][0]["origin"] == "10 20 30"
+    assert lm["static_prop_origins_count"] == 1

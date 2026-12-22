@@ -106,7 +106,13 @@ def _sprite_edit(block: bytes, kv: dict, contents: PointContents | None, report:
     if contents is not None and contents.solid(origin):
         report["sprites_kept_inside_solid"] += 1
         return None
-    if strict and not _clear_around(origin, contents, props):
+    try:
+        scale = float(kv.get(b"scale", b"1") or 1.0)
+    except ValueError:
+        scale = 1.0
+    if scale <= 0.0:
+        scale = 1.0
+    if strict and not _clear_around(origin, contents, props, scale=scale):
         report["sprites_kept_near_geometry"] += 1
         return None
     report["sprites_glow_to_additive"] += 1
@@ -116,16 +122,20 @@ def _sprite_edit(block: bytes, kv: dict, contents: PointContents | None, report:
 # Custo-benefício converts a glow only with nothing near it: an additive sprite is cut by whatever stands in
 # front of it, and on ttt_rio_triforce_a3 the glow of a lamp became a hard edge against a wall and the glow
 # inside a hanging lamp's shade disappeared (2026-11-14). Máximo converts every glow that is not inside solid.
-CLEAR_SOLID = 32.0                 # no solid world point within this distance (sampled in 26 directions)
+CLEAR_SOLID = 32.0                 # no solid world point within this distance at scale=1 (sampled in 26 directions)
+CLEAR_SOLID_MIN = 8.0              # floor for tiny scale<1 sprites (e.g. scale=0.2 indicator flares)
 CLEAR_PROP = 48.0                  # no static prop or prop entity origin within this distance
 _DIRS = [(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if (x, y, z) != (0, 0, 0)]
 _DIRS = [tuple(c / (x * x + y * y + z * z) ** 0.5 for c in (x, y, z)) for x, y, z in _DIRS]
 
 
-def _clear_around(origin, contents: PointContents | None, props) -> bool:
+def _clear_around(origin, contents: PointContents | None, props, scale: float = 1.0) -> bool:
     if contents is None:
         return False
-    for r in (8.0, 16.0, 24.0, CLEAR_SOLID):
+    # Sprite world radius scales linearly with `scale` (default 1.0 -> CLEAR_SOLID=32.0).
+    eff_solid = max(CLEAR_SOLID_MIN, min(CLEAR_SOLID, CLEAR_SOLID * scale))
+    radii = (eff_solid * 0.25, eff_solid * 0.5, eff_solid * 0.75, eff_solid)
+    for r in radii:
         for d in _DIRS:
             if contents.solid((origin[0] + d[0] * r, origin[1] + d[1] * r, origin[2] + d[2] * r)):
                 return False
@@ -134,7 +144,7 @@ def _clear_around(origin, contents: PointContents | None, props) -> bool:
 
 
 def prop_origins(data: bytes, L, entities: bytes) -> list[tuple[float, float, float]]:
-    """Origins of the static props (game lump sprp, read in place) and of the prop entities."""
+    """Origins of the static props (game lump sprp, including Valve LZMA-compressed sprp) and prop entities."""
     out = []
     ofs, length = L[bsp_repack.LUMP_GAME][0], L[bsp_repack.LUMP_GAME][1]
     if length >= 4 and not L[bsp_repack.LUMP_GAME][3]:
@@ -143,18 +153,27 @@ def prop_origins(data: bytes, L, entities: bytes) -> list[tuple[float, float, fl
             (count,) = struct.unpack_from("<i", g, 0)
             for k in range(count):
                 gid, flags, _ver, gofs, glen = struct.unpack_from("<iHHii", g, 4 + 16 * k)
-                if gid.to_bytes(4, "big") != b"sprp" or flags & 1 or not ofs <= gofs < ofs + length:
+                if gid.to_bytes(4, "big") != b"sprp" or not ofs <= gofs < ofs + length:
                     continue
-                p = gofs - ofs
-                (n,) = struct.unpack_from("<i", g, p)
+                start = gofs - ofs
+                if flags & 1:
+                    # Valve-compressed game lump: decompress using the LZMA header stored at `start`.
+                    try:
+                        blob = bsp_repack.valve_unlzma(g[start:])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    sub, p, end = blob, 0, len(blob)
+                else:
+                    sub, p, end = g, start, min(len(g), start + glen)
+                (n,) = struct.unpack_from("<i", sub, p)
                 p += 4 + 128 * n
-                (nl,) = struct.unpack_from("<i", g, p)
+                (nl,) = struct.unpack_from("<i", sub, p)
                 p += 4 + 2 * nl
-                (np_,) = struct.unpack_from("<i", g, p)
+                (np_,) = struct.unpack_from("<i", sub, p)
                 p += 4
-                size = (gofs - ofs + glen - p) // np_ if np_ else 0
+                size = (end - p) // np_ if np_ else 0
                 if size >= 12:
-                    out += [struct.unpack_from("<3f", g, p + i * size) for i in range(np_)]
+                    out += [struct.unpack_from("<3f", sub, p + i * size) for i in range(np_)]
         except struct.error:
             pass
     for m in ENTITY.finditer(entities):
@@ -167,6 +186,39 @@ def prop_origins(data: bytes, L, entities: bytes) -> list[tuple[float, float, fl
             if len(o) == 3:
                 out.append(o)
     return out
+
+
+def extract_landmarks(data: bytes) -> dict:
+    """Extract map spawns, water/cubemap/fog metadata, and static-prop summary for QA verification."""
+    L = bsp_repack.lumps(data)
+    entities = bsp_repack.lump_data(data, L, 0)
+    spawns: list[dict] = []
+    cameras: list[dict] = []
+    water_lod = 0
+    fog: dict = {}
+    skyname = ""
+    for m in ENTITY.finditer(entities):
+        kv = {k.lower(): v.decode("latin-1", errors="replace") for k, v in KEYVALUE.findall(m.group(0))}
+        cls = kv.get(b"classname", "").lower()
+        if cls == "worldspawn":
+            skyname = kv.get(b"skyname", "")
+        elif cls in ("info_player_start", "info_player_deathmatch", "info_player_terrorist", "info_player_counterterrorist"):
+            spawns.append({"classname": cls, "origin": kv.get(b"origin", ""), "angles": kv.get(b"angles", "0 0 0")})
+        elif cls in ("point_viewcontrol", "info_observer_point", "point_camera"):
+            cameras.append({"classname": cls, "origin": kv.get(b"origin", ""), "angles": kv.get(b"angles", "0 0 0"),
+                            "targetname": kv.get(b"targetname", "")})
+        elif cls == "water_lod_control":
+            water_lod += 1
+        elif cls == "env_fog_controller" and not fog:
+            fog = {k.decode(): kv[k] for k in (b"fogenable", b"fogstart", b"fogend", b"fogmaxdensity", b"farz") if k in kv}
+    return {
+        "skyname": skyname,
+        "spawns": spawns[:12],
+        "cameras": cameras[:8],
+        "water_lod_control": water_lod,
+        "fog": fog,
+        "static_prop_origins_count": len(prop_origins(data, L, entities)),
+    }
 
 
 def plan_entities(entities: bytes, level: str, contents: PointContents | None = None,
@@ -192,7 +244,7 @@ def plan_entities(entities: bytes, level: str, contents: PointContents | None = 
             new = _flag_edit(block, kv, by_class[cls][0])
             if new is not None:
                 report[by_class[cls][1]] += 1
-        elif cls == b"env_sprite" and sprites:
+        elif cls in (b"env_sprite", b"env_glow") and sprites:
             new = _sprite_edit(block, kv, contents, report, level in STRICT_SPRITE_LEVELS, props)
         if new is None:
             continue

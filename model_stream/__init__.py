@@ -78,7 +78,9 @@ def write_runtime(out_root: Path, manifest: dict, addon_name: str) -> list[Path]
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PACKAGE / "probe" / name, dst)
         written.append(dst)
-    slug = hashlib.sha1(addon_name.lower().encode("utf-8")).hexdigest()[:10]
+    slug = hashlib.sha1(
+        (addon_name.lower() + "\0" + "\n".join(sorted(manifest))).encode("utf-8")
+    ).hexdigest()[:10]
     # Keep the AddCSLuaFile client script permanently well under srcds's hard 64 KB LZMA ceiling
     # by storing the model->stream manifest JSON in data_static/gmo/ (packed in .gma, read via GAME).
     man_ext = next((Path(v).suffix for v in manifest.values() if Path(v).suffix), ".dat")

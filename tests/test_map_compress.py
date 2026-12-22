@@ -418,3 +418,167 @@ def test_textures_of_the_sky_cubemaps_and_cutouts_keep_their_size(tmp_path):
     assert items["skybox/sky_rt"].drop == 0 and items["maps/mymap/patched"].drop == 0
     assert items["brick/fence"].drop == 1
     assert items["brick/wall"].drop >= 2
+
+
+def test_water_materials_protect_normals_dudv_and_bottommaterial_even_with_basetexture(tmp_path):
+    """rp_evocity_v33x ships Water VMTs (e.g. POOLWATER.vmt) that carry BOTH $basetexture AND
+    $normalmap/$bottommaterial: size_bound must protect all water normal/refract/flow/bottom textures."""
+    from texlab.size_bound import size_bound_refs
+
+    pak = {
+        "materials/liquids/poolwater.vmt": (
+            b'"Water" {\n'
+            b'  "$basetexture" "dev/water"\n'
+            b'  "$abovewater" 1\n'
+            b'  "$normalmap" "dev/water_normal"\n'
+            b'  "$bottommaterial" "liquids/poolwater_beneath"\n'
+            b'  "Water_DX90" { "$dudvmap" "dev/water_dudv" }\n'
+            b'}\n'
+        ),
+        "materials/liquids/poolwater_beneath.vmt": (
+            b'"Water" {\n'
+            b'  "$abovewater" 0\n'
+            b'  "$bumpmap" "nature/water_beneath_n"\n'
+            b'}\n'
+        ),
+    }
+    bsp = make_bsp(pak, names=["LIQUIDS/POOLWATER"])
+    root = tmp_path / "addon"
+    (root / "maps").mkdir(parents=True)
+    (root / "maps" / "watermap.bsp").write_bytes(bsp)
+    refs = size_bound_refs(root)
+    assert {"dev/water", "dev/water_normal", "dev/water_dudv", "nature/water_beneath_n"} <= refs
+
+
+def test_scan_rejects_windows_drives_double_slashes_and_unifies_mixed_case_cross_platform(tmp_path):
+    """Cross-platform (Windows + Linux) pakfile staging safety:
+    - Windows drive prefixes like G:/... are never staged (even on POSIX where Path('G:/...').is_absolute() is False);
+    - Duplicate-slash entries like materials//0.vmt (gm_mobenix_v3_final) are kept verbatim without creating duplicates;
+    - Mixed-case paths like materials/Models/Prop.vtf unify under lowercase in staging and restore original names."""
+    files = {
+        "G:/author/lumps/x.lmp": b"drive_bytes",
+        "materials//0.vmt": b'"LightmappedGeneric" { "$basetexture" "brick/wall01" }',
+        "materials/Models/Prop.vtf": b"VTF\x00" + bytes(400),
+        "materials/Glass/break.vtf": b"upper_bytes",
+        "materials/glass/break.vtf": b"lower_bytes",
+    }
+    root = tmp_path / "in"
+    (root / "m" / "maps").mkdir(parents=True)
+    (root / "m" / "maps" / "m.bsp").write_bytes(make_bsp(files))
+    work, out = tmp_path / "work", tmp_path / "out"
+    assert batch_scan_map_bsp.main([str(root), "--work", str(work)]) == 0
+    stage = next(work.glob("staging/*/pak_contents"))
+    assert not (stage / "G:").exists() and not (stage / "g:").exists()
+    assert not (stage / "materials" / "0.vmt").exists()
+    assert (stage / "materials" / "models" / "prop.vtf").is_file()
+    (stage / "materials" / "models" / "prop.vtf").write_bytes(b"VTF\x00opt")
+    # Stray optimizer temp files must never leak into the rebuilt pakfile
+    (stage / "materials" / "models" / "prop.vtf.mapopt.tmp").write_bytes(b"tmp")
+    (stage / "materials" / "models" / "prop.vtf.vmtrepair.tmp").write_bytes(b"tmp2")
+
+    assert batch_build_map_bsp.main([str(root), "--work", str(work), "--out", str(out), "--jobs", "1"]) == 0
+    rebuilt_list, _ = bsp_repack.pak_files((out / "m" / "maps" / "m.bsp").read_bytes())
+    assert [n for n, _d in rebuilt_list] == list(files.keys())
+    rebuilt = dict(rebuilt_list)
+    assert rebuilt["G:/author/lumps/x.lmp"] == b"drive_bytes"
+    assert rebuilt["materials//0.vmt"] == files["materials//0.vmt"]
+    assert rebuilt["materials/Models/Prop.vtf"] == b"VTF\x00opt"
+    assert rebuilt["materials/Glass/break.vtf"] == b"upper_bytes"
+    assert rebuilt["materials/glass/break.vtf"] == b"lower_bytes"
+
+
+def test_optimize_map_models_vcache_tristrip_and_vvd_exact_preserves_lods(tmp_path):
+    """optimize_map_models losslessly drops dead VTXs, snaps VVD normals, and applies meshopt vcache +
+    TRI_STRIP on .dx90.vtx while preserving every LOD and exact oriented triangle topology."""
+    import vtx_tristrip_optimizer
+
+    models = tmp_path / "models" / "props"
+    models.mkdir(parents=True)
+
+    # Minimal valid VVD v4 with 4 vertices (non-snapped normals -> must change and keep exact UBYTE4 codes)
+    nverts = 4
+    vstart = 64
+    vvd = bytearray(vstart + nverts * 48)
+    vvd[0:4] = b"IDSV"
+    struct.pack_into("<iiii", vvd, 4, 4, 0, 2, nverts)  # version=4, checksum=0, numLODs=2, lod0=4
+    struct.pack_into("<4i", vvd, 48, 0, 0, vstart, 0)
+    for i in range(nverts):
+        off = vstart + i * 48
+        struct.pack_into("<3f3B", vvd, off, 1.0, 0.0, 0.0, 0, 0, 0)
+        vvd[off + 15] = 1
+        # Position, slightly noisy unit normal, UV
+        struct.pack_into("<8f", vvd, off + 16, float(i % 2), float(i // 2), 0.0, 0.1234567, 0.2345678, 0.964201, 0.0, 0.0)
+    (models / "crate.vvd").write_bytes(bytes(vvd))
+    (models / "crate.dx80.vtx").write_bytes(b"dead_dx80")
+    (models / "crate.sw.vtx").write_bytes(b"dead_sw")
+
+    # Build a valid VTX v7 with 1 bodypart, 1 model, 1 LOD, 1 mesh, 1 strip_group, 1 TRI_LIST strip (a 4x4 grid = 32 tris)
+    cols, rows = 5, 5
+    nv = cols * rows
+    tris = []
+    for r in range(rows - 1):
+        for c in range(cols - 1):
+            a, b, d, e = r * cols + c, r * cols + c + 1, (r + 1) * cols + c, (r + 1) * cols + c + 1
+            tris += [a, b, d, b, e, d]
+    # Header(36) + matlist(8) + bodypart(8) + model(8) + lod(12) + mesh(9) + stripgroup(25) + strip(27) + verts(nv*9) + indices(len*2)
+    off_mat = 36
+    off_bp = off_mat + 8
+    off_mdl = off_bp + 8
+    off_lod = off_mdl + 8
+    off_mesh = off_lod + 12
+    off_sg = off_mesh + 9
+    off_strip = off_sg + 25
+    off_verts = off_strip + 27
+    off_idx = off_verts + nv * 9
+    vtx = bytearray(off_idx + len(tris) * 2)
+    struct.pack_into("<iiHHiiiiii", vtx, 0, 7, 0, 0, 0, 0, 0, 1, off_mat, 1, off_bp)
+    struct.pack_into("<ii", vtx, off_mat, 0, 0)
+    struct.pack_into("<ii", vtx, off_bp, 1, off_mdl - off_bp)
+    struct.pack_into("<ii", vtx, off_mdl, 1, off_lod - off_mdl)
+    struct.pack_into("<iif", vtx, off_lod, 1, off_mesh - off_lod, 0.0)
+    struct.pack_into("<iiB", vtx, off_mesh, 1, off_sg - off_mesh, 0)
+    struct.pack_into("<iiiiiiB", vtx, off_sg, nv, off_verts - off_sg, len(tris), off_idx - off_sg, 1, off_strip - off_sg, 0)
+    struct.pack_into("<iiiihBii", vtx, off_strip, len(tris), 0, nv, 0, 1, vtx_tristrip_optimizer.TRI_LIST, 0, 0)
+    for i in range(nv):
+        struct.pack_into("<3BBH3B", vtx, off_verts + i * 9, 0, 0, 0, 1, i, 0, 0, 0)
+    struct.pack_into(f"<{len(tris)}H", vtx, off_idx, *tris)
+    vtx_path = models / "crate.dx90.vtx"
+    vtx_path.write_bytes(bytes(vtx))
+
+    rep = batch_build_map_bsp.optimize_map_models(tmp_path, jobs=1)
+    assert rep["dropped_vtx_files"] == 2
+    assert not (models / "crate.dx80.vtx").exists() and not (models / "crate.sw.vtx").exists()
+    assert rep["vvd_changed"] == 1
+    assert struct.unpack_from("<i", (models / "crate.vvd").read_bytes(), 12)[0] == 2  # LOD count untouched
+    if batch_build_map_bsp._find_native_vtx_lib("meshopt_stripify") is not None:
+        assert rep["vtx_optimized"] == 1
+        assert rep["vtx_bytes_after"] < rep["vtx_bytes_before"]
+        parsed_after = vtx_tristrip_optimizer.VtxReader(vtx_path).parse()
+        assert all(s.flags == vtx_tristrip_optimizer.TRI_STRIP for _g, s in vtx_tristrip_optimizer._all_strips(parsed_after))
+
+
+def test_optimize_map_audio_native_looped_msadpcm(tmp_path):
+    """optimize_map_audio encodes looped stereo map WAVs via C++17 compensated-loop MS-ADPCM (format tag 2,
+    cue chunk preserved, strictly smaller) with zero Lua stubs so C++ ambient_generic precaches cleanly."""
+    from audio_stream.codec import available as gmoa_available, parse_wav_header_and_loop, write_pcm16_wav_bytes
+
+    if not gmoa_available():
+        pytest.skip("gmoa_native library unavailable")
+    sound_dir = tmp_path / "sound" / "ambient"
+    sound_dir.mkdir(parents=True)
+    # 2 seconds of smooth 44100 Hz stereo sine (looped from sample 1000)
+    sr = 44100
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    s = np.round(np.sin(2.0 * np.pi * 220.0 * t) * 16000.0).astype(np.int16)
+    stereo = np.stack([s, s], axis=1).tobytes()
+    wav_bytes = write_pcm16_wav_bytes(stereo, sr, 2, has_loop=True, loop_start=1000)
+    wav_path = sound_dir / "loop_amb.wav"
+    wav_path.write_bytes(wav_bytes)
+
+    rep = batch_build_map_bsp.optimize_map_audio(tmp_path, jobs=1, profile="balanced")
+    assert rep["files_optimized"] == 1
+    assert rep["bytes_after"] < rep["bytes_before"] * 0.4
+    out_raw = wav_path.read_bytes()
+    meta = parse_wav_header_and_loop(out_raw)
+    assert meta["tag"] == 2 and meta["has_loop"] is True
+    assert not (tmp_path / "lua").exists() and not (tmp_path / "data_static").exists()

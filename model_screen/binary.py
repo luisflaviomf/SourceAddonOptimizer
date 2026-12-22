@@ -30,6 +30,8 @@ class Strip:
     index_offset: int
     num_verts: int
     vert_offset: int
+    topology_count: int = 0      # MDL v49 StripHeader_t (35 bytes) extra fields
+    topology_offset: int = 0
 
 
 @dataclass
@@ -38,6 +40,7 @@ class StripGroup:
     verts: np.ndarray            # (n, 9) uint8 raw vertex records
     indices: np.ndarray          # (m,) uint16
     strips: list[Strip]
+    topology: bytes = b""        # MDL v49 StripGroupHeader_t (33 bytes) optional topology bytes
 
 
 @dataclass
@@ -57,45 +60,106 @@ class Vtx:
     header: bytes                # first 36 bytes (offsets rewritten on save)
     bodyparts: list[list[list[Lod]]]   # [bodypart][model][lod]
     mat_replacement: bytes       # raw tail block (material replacement lists + strings)
+    sg_stride: int = 25          # 25 for MDL v44-v48, 33 for MDL v49 (extra topology fields)
+    strip_stride: int = 27       # 27 for MDL v44-v48, 35 for MDL v49 (extra topology fields)
 
 
-def parse_vtx(raw: bytes) -> Vtx:
+def _parse_vtx_with_stride(raw: bytes, sg_stride: int, strip_stride: int) -> tuple[Vtx, int]:
+    """Parse VTX v7 using explicit StripGroup / Strip header strides. Returns (Vtx, gap_count)."""
     ver = struct.unpack_from("<i", raw, 0)[0]
     if ver != 7:
         raise ValueError("unsupported VTX version")
+    nraw = len(raw)
     nlods, mrl, nbp, bpo = struct.unpack_from("<iiii", raw, 20)
-    ends = []
+    if nlods < 0 or nbp < 0 or bpo < 0 or bpo + nbp * 8 > nraw:
+        raise ValueError("VTX header out of bounds")
+    ends = [36, bpo + nbp * 8]
+    sg_spans: list[tuple[int, int]] = []
+    st_spans: list[tuple[int, int]] = []
     bodyparts = []
     for b in range(nbp):
         bp = bpo + b * 8
         nmodels, mo = struct.unpack_from("<ii", raw, bp)
+        if nmodels < 0 or (nmodels and (bp + mo < 0 or bp + mo + nmodels * 8 > nraw)):
+            raise ValueError("VTX model array out of bounds")
         models = []
         for mi in range(nmodels):
             mp = bp + mo + mi * 8
             nl, lo = struct.unpack_from("<ii", raw, mp)
+            if nl < 0 or (nl and (mp + lo < 0 or mp + lo + nl * 12 > nraw)):
+                raise ValueError("VTX LOD array out of bounds")
             lods = []
             for li in range(nl):
                 lp = mp + lo + li * 12
                 nmeshes, meo, sw = struct.unpack_from("<iif", raw, lp)
+                if nmeshes < 0 or (nmeshes and (lp + meo < 0 or lp + meo + nmeshes * 9 > nraw)):
+                    raise ValueError("VTX mesh array out of bounds")
                 meshes = []
                 for k in range(nmeshes):
                     kp = lp + meo + k * 9
                     nsg, sgo, mflags = struct.unpack_from("<iiB", raw, kp)
+                    if nsg < 0 or (nsg and (kp + sgo < 0 or kp + sgo + nsg * sg_stride > nraw)):
+                        raise ValueError("VTX strip-group array out of bounds")
+                    if nsg:
+                        sg_spans.append((kp + sgo, kp + sgo + nsg * sg_stride))
+                        ends.append(kp + sgo + nsg * sg_stride)
                     groups = []
                     for g in range(nsg):
-                        gp = kp + sgo + g * 25
+                        gp = kp + sgo + g * sg_stride
                         nv, vo, ni, io, ns, so, gflags = struct.unpack_from("<iiiiiiB", raw, gp)
-                        verts = np.frombuffer(raw, np.uint8, nv * VTX_VERT, gp + vo).reshape(nv, VTX_VERT).copy()
-                        idx = np.frombuffer(raw, "<u2", ni, gp + io).copy()
-                        ends += [gp + vo + nv * VTX_VERT, gp + io + ni * 2]
+                        if nv < 0 or ni < 0 or ns < 0:
+                            raise ValueError("negative VTX strip-group count")
+                        if nv and (gp + vo < 0 or gp + vo + nv * VTX_VERT > nraw):
+                            raise ValueError("VTX vertices out of bounds")
+                        if ni and (gp + io < 0 or gp + io + ni * 2 > nraw):
+                            raise ValueError("VTX indices out of bounds")
+                        if ns and (gp + so < 0 or gp + so + ns * strip_stride > nraw):
+                            raise ValueError("VTX strips out of bounds")
+                        topo = b""
+                        if sg_stride == 33:
+                            ntop, topo_off = struct.unpack_from("<ii", raw, gp + 25)
+                            if ntop < 0 or ntop > 10_000_000:
+                                raise ValueError("invalid VTX topology count")
+                            if ntop:
+                                if gp + topo_off < 0 or gp + topo_off + ntop * 2 > nraw:
+                                    raise ValueError("VTX topology out of bounds")
+                                topo = raw[gp + topo_off: gp + topo_off + ntop * 2]
+                                ends.append(gp + topo_off + ntop * 2)
+                        verts = (np.frombuffer(raw, np.uint8, nv * VTX_VERT, gp + vo).reshape(nv, VTX_VERT).copy()
+                                 if nv else np.zeros((0, VTX_VERT), np.uint8))
+                        idx = (np.frombuffer(raw, "<u2", ni, gp + io).copy()
+                               if ni else np.zeros(0, np.uint16))
+                        if ni and nv and int(idx.max()) >= nv:
+                            raise ValueError("VTX index exceeds strip-group vertex count")
+                        if nv:
+                            ends.append(gp + vo + nv * VTX_VERT)
+                        if ni:
+                            ends.append(gp + io + ni * 2)
+                        if ns:
+                            st_spans.append((gp + so, gp + so + ns * strip_stride))
+                            ends.append(gp + so + ns * strip_stride)
                         strips = []
                         for s in range(ns):
-                            sp = gp + so + s * 27
+                            sp = gp + so + s * strip_stride
                             sni, sio, snv, svo, snb, sflags, nbsc, bsco = struct.unpack_from("<iiiihBii", raw, sp)
-                            bsc = raw[sp + bsco: sp + bsco + nbsc * 8] if nbsc else b""
-                            ends.append(sp + bsco + nbsc * 8)
-                            strips.append(Strip(snb, sflags, bsc, sni, sio, snv, svo))
-                        groups.append(StripGroup(gflags, verts, idx, strips))
+                            if sni < 0 or sio < 0 or sio + sni > ni or snv < 0 or svo < 0 or svo + snv > nv:
+                                raise ValueError("VTX strip range out of bounds")
+                            if snb < 0 or nbsc < 0 or nbsc > 1024 or (sflags & ~0x07) != 0:
+                                raise ValueError("invalid VTX strip header")
+                            if nbsc:
+                                if sp + bsco < 0 or sp + bsco + nbsc * 8 > nraw:
+                                    raise ValueError("VTX bone changes out of bounds")
+                                bsc = raw[sp + bsco: sp + bsco + nbsc * 8]
+                                ends.append(sp + bsco + nbsc * 8)
+                            else:
+                                bsc = b""
+                            st_ntop = st_topo = 0
+                            if strip_stride == 35:
+                                st_ntop, st_topo = struct.unpack_from("<ii", raw, sp + 27)
+                                if st_ntop < 0 or st_ntop > (len(topo) // 2):
+                                    raise ValueError("invalid VTX strip topology count")
+                            strips.append(Strip(snb, sflags, bsc, sni, sio, snv, svo, st_ntop, st_topo))
+                        groups.append(StripGroup(gflags, verts, idx, strips, topo))
                     meshes.append(Mesh(mflags, groups))
                 lods.append(Lod(sw, meshes))
             models.append(lods)
@@ -105,11 +169,41 @@ def parse_vtx(raw: bytes) -> Vtx:
         tail = raw[mrl:]
     elif mrl:
         raise ValueError("material replacement list is not the trailing block")
-    return Vtx(raw[:36], bodyparts, tail)
+    # Count exact 8-byte gaps between consecutive strip-group / strip header blocks (hallmark of v49 read as v48)
+    gaps = 0
+    for spans in (sg_spans, st_spans):
+        spans.sort()
+        for (_, e0), (s1, _) in zip(spans, spans[1:]):
+            if s1 - e0 == 8:
+                gaps += 1
+    return Vtx(raw[:36], bodyparts, tail, sg_stride=sg_stride, strip_stride=strip_stride), gaps
+
+
+def parse_vtx(raw: bytes, mdl_version: int | None = None) -> Vtx:
+    """Parse VTX v7, supporting both MDL v44-v48 (25/27-byte) and MDL v49 (33/35-byte) strip headers."""
+    order = ((33, 35), (25, 27)) if (mdl_version is not None and mdl_version >= 49) else ((25, 27), (33, 35))
+    first_err = None
+    best: tuple[Vtx, int] | None = None
+    for sg_s, st_s in order:
+        try:
+            vtx, gaps = _parse_vtx_with_stride(raw, sg_s, st_s)
+        except (ValueError, struct.error, IndexError) as exc:
+            if first_err is None:
+                first_err = exc
+            continue
+        if gaps == 0:
+            return vtx
+        if best is None or gaps < best[1]:
+            best = (vtx, gaps)
+    if best is not None:
+        return best[0]
+    raise first_err if first_err is not None else ValueError("failed to parse VTX")
 
 
 def write_vtx(v: Vtx) -> bytes:
     out = bytearray(v.header)
+    sg_stride = int(getattr(v, "sg_stride", 25))
+    strip_stride = int(getattr(v, "strip_stride", 27))
 
     def alloc(n):
         pos = len(out)
@@ -143,39 +237,59 @@ def write_vtx(v: Vtx) -> bytes:
     for (b, m, li), kp in mesh_hdr.items():
         for k, mesh in enumerate(v.bodyparts[b][m][li].meshes):
             hp = kp + k * 9
-            gp = alloc(25 * len(mesh.groups)) if mesh.groups else hp
+            gp = alloc(sg_stride * len(mesh.groups)) if mesh.groups else hp
             struct.pack_into("<iiB", out, hp, len(mesh.groups), (gp - hp) if mesh.groups else 0, mesh.flags)
             group_hdr[(b, m, li, k)] = gp
     strip_hdr = {}
     for key, gp in group_hdr.items():
         b, m, li, k = key
         for g, grp in enumerate(v.bodyparts[b][m][li].meshes[k].groups):
-            hp = gp + g * 25
-            sp = alloc(27 * len(grp.strips)) if grp.strips else hp
+            hp = gp + g * sg_stride
+            sp = alloc(strip_stride * len(grp.strips)) if grp.strips else hp
             strip_hdr[key + (g,)] = (hp, sp)
     # payloads
+    v49_empty_topo_hps: list[int] = []
     for key, (hp, sp) in strip_hdr.items():
         b, m, li, k, g = key
         grp = v.bodyparts[b][m][li].meshes[k].groups[g]
-        vpos = alloc(grp.verts.size)
-        out[vpos:vpos + grp.verts.size] = grp.verts.tobytes()
-        ipos = alloc(grp.indices.size * 2)
-        out[ipos:ipos + grp.indices.size * 2] = grp.indices.astype("<u2").tobytes()
-        struct.pack_into("<iiiiiiB", out, hp, len(grp.verts), vpos - hp, len(grp.indices), ipos - hp,
+        vpos = alloc(grp.verts.size) if grp.verts.size else hp
+        if grp.verts.size:
+            out[vpos:vpos + grp.verts.size] = grp.verts.tobytes()
+        ipos = alloc(grp.indices.size * 2) if grp.indices.size else hp
+        if grp.indices.size:
+            out[ipos:ipos + grp.indices.size * 2] = grp.indices.astype("<u2").tobytes()
+        struct.pack_into("<iiiiiiB", out, hp, len(grp.verts), (vpos - hp) if grp.verts.size else 0,
+                         len(grp.indices), (ipos - hp) if grp.indices.size else 0,
                          len(grp.strips), (sp - hp) if grp.strips else 0, grp.flags)
+        if sg_stride == 33:
+            topo = getattr(grp, "topology", b"") or b""
+            if topo:
+                tpos = alloc(len(topo))
+                out[tpos:tpos + len(topo)] = topo
+                struct.pack_into("<ii", out, hp + 25, len(topo) // 2, tpos - hp)
+            else:
+                struct.pack_into("<ii", out, hp + 25, 0, 0)
+                v49_empty_topo_hps.append(hp)
         for s, st in enumerate(grp.strips):
-            shp = sp + s * 27
+            shp = sp + s * strip_stride
             bpos = alloc(len(st.bone_changes)) if st.bone_changes else shp
             if st.bone_changes:
                 out[bpos:bpos + len(st.bone_changes)] = st.bone_changes
             struct.pack_into("<iiiihBii", out, shp, st.num_indices, st.index_offset, st.num_verts, st.vert_offset,
                              st.num_bones, st.flags, len(st.bone_changes) // 8, (bpos - shp) if st.bone_changes else 0)
+            if strip_stride == 35:
+                struct.pack_into("<ii", out, shp + 27, getattr(st, "topology_count", 0),
+                                 getattr(st, "topology_offset", 0))
     if v.mat_replacement:
         mpos = alloc(len(v.mat_replacement))
         out[mpos:] = v.mat_replacement
         struct.pack_into("<i", out, 24, mpos)
     else:
         struct.pack_into("<i", out, 24, 0)
+    # Match Valve studiomdl v49: empty topologyOffset points to EOF (len(out) - hp)
+    eof = len(out)
+    for hp in v49_empty_topo_hps:
+        struct.pack_into("<i", out, hp + 29, eof - hp)
     return bytes(out)
 
 
@@ -239,8 +353,10 @@ def flatten_lods(mdl: Path) -> bool:
     vtx_nlods = struct.unpack_from("<i", vtx_raw, 20)[0]
     if nlods <= 1 and nfix == 0 and vtx_nlods <= 1:
         return False
-    if mdl.read_bytes()[377] != 0:          # studiohdr_t.rootLOD
+    raw_mdl = mdl.read_bytes()
+    if raw_mdl[377] != 0:          # studiohdr_t.rootLOD
         return False
+    mdl_ver = struct.unpack_from("<i", raw_mdl, 4)[0]
     n_all = lodv[0]
     V = np.frombuffer(vvd, np.uint8, n_all * VVD_V, vstart).reshape(n_all, VVD_V)
     T = np.frombuffer(vvd, np.uint8, n_all * 16, tstart).reshape(n_all, 16) if (tstart and tstart + n_all * 16 <= len(vvd)) else None
@@ -272,7 +388,7 @@ def flatten_lods(mdl: Path) -> bool:
         t_bytes = b""
     struct.pack_into("<4i", header, 48, 0, 64, 64, tstart_new)
     new_vvd = bytes(header) + V[order].tobytes() + t_bytes
-    tree = parse_vtx(vtx_raw)
+    tree = parse_vtx(vtx_raw, mdl_version=mdl_ver)
     for models in tree.bodyparts:
         for m, lods in enumerate(models):
             models[m] = lods[:1]
@@ -290,8 +406,9 @@ def flatten_lods(mdl: Path) -> bool:
 def mesh_arrays(mdl: Path):
     """Per (bodypart, model, mesh): VVD slice indices and VTX triangles in mesh-local ids."""
     raw_mdl = mdl.read_bytes()
+    mdl_ver = struct.unpack_from("<i", raw_mdl, 4)[0]
     parts, nflex = walk_mdl(raw_mdl)
-    vtx = parse_vtx(Path(str(mdl.with_suffix("")) + ".dx90.vtx").read_bytes())
+    vtx = parse_vtx(Path(str(mdl.with_suffix("")) + ".dx90.vtx").read_bytes(), mdl_version=mdl_ver)
     out = []
     for b, models in enumerate(parts):
         for m, model in enumerate(models):
@@ -318,9 +435,10 @@ def rewrite_model_bytes(mdl: Path, new_tris: dict, drop_tangents: bool = False):
     always preserved (or synthesized when absent) whenever vertices are emitted; drop_tangents is
     retained only for backward API compatibility."""
     raw_mdl = bytearray(mdl.read_bytes())
+    mdl_ver = struct.unpack_from("<i", raw_mdl, 4)[0]
     vvd_raw = mdl.with_suffix(".vvd").read_bytes()
     vtx_path = Path(str(mdl.with_suffix("")) + ".dx90.vtx")
-    vtx = parse_vtx(vtx_path.read_bytes())
+    vtx = parse_vtx(vtx_path.read_bytes(), mdl_version=mdl_ver)
     parts, nflex = walk_mdl(bytes(raw_mdl))
     nlods = struct.unpack_from("<i", vvd_raw, 12)[0]
     lodv = list(struct.unpack_from("<8i", vvd_raw, 16))

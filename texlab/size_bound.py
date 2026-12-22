@@ -132,22 +132,65 @@ class _Materials:
             return None
 
     def textures(self, name: str, world: bool, depth: int = 0) -> set[str]:
-        """The textures of material `name` that set its size: $basetexture; for a world material without one
-        (water), its normal map too."""
+        """The textures of material `name` that set its size: $basetexture; for water materials, every
+        normal/refract/flow texture and $bottommaterial too; for other world materials without $basetexture,
+        their normal map."""
         text = self.text(name)
         if text is None:
             m = _PATCH_NAME.match(name)
             return self.textures(m.group(1), world, depth + 1) if m and depth < 4 else set()
         shader, params = parse_keyvalues(text)
         if shader == "patch":
+            found = set()
             for section in ("replace", "insert"):
                 block = params.get(section)
-                if isinstance(block, dict) and isinstance(block.get("$basetexture"), str):
-                    return {normalize_texture_ref(block["$basetexture"])}
+                if isinstance(block, dict):
+                    if isinstance(block.get("$basetexture"), str) and block["$basetexture"].strip():
+                        found.add(normalize_texture_ref(block["$basetexture"]))
+                    if isinstance(block.get("$bottommaterial"), str) and block["$bottommaterial"].strip() and depth < 4:
+                        found |= self.textures(_material_name(block["$bottommaterial"]), world, depth + 1)
             include = params.get("include")
             if isinstance(include, str) and depth < 4:
-                return self.textures(_material_name(include), world, depth + 1)
-            return set()
+                inc = self.textures(_material_name(include), world, depth + 1)
+                # If patch overrides $basetexture on a non-water material, keep the override; water keeps all.
+                if found and not any(k in params for k in ("$abovewater", "%compilewater")):
+                    inc_text = self.text(_material_name(include))
+                    inc_sh = parse_keyvalues(inc_text)[0] if inc_text else ""
+                    if inc_sh != "water":
+                        return found
+                found |= inc
+            return found
+        is_water = (
+            shader == "water"
+            or "$abovewater" in params
+            or "%compilewater" in params
+            or "$bottommaterial" in params
+        )
+        if is_water:
+            water_keys = (
+                "$basetexture", "$normalmap", "$bumpmap", "$dudvmap",
+                "$flowmap", "$flow_noise_texture", "$refracttinttexture",
+            )
+            refs = {
+                normalize_texture_ref(params[k])
+                for k in water_keys
+                if isinstance(params.get(k), str) and params[k].strip()
+            }
+            for sub in params.values():
+                if isinstance(sub, dict):
+                    for k in water_keys:
+                        val = sub.get(k)
+                        if isinstance(val, str) and val.strip():
+                            refs.add(normalize_texture_ref(val))
+            if depth < 4:
+                for mk in ("$bottommaterial", "$fallbackmaterial"):
+                    mv = params.get(mk)
+                    if isinstance(mv, str) and mv.strip():
+                        refs |= self.textures(_material_name(mv), world=True, depth=depth + 1)
+                    for sub in params.values():
+                        if isinstance(sub, dict) and isinstance(sub.get(mk), str) and sub[mk].strip():
+                            refs |= self.textures(_material_name(sub[mk]), world=True, depth=depth + 1)
+            return refs
         base = params.get("$basetexture")
         if isinstance(base, str) and base.strip():
             return {normalize_texture_ref(base)}

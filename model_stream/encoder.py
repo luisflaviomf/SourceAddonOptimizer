@@ -113,7 +113,16 @@ def vvd_records(mdl: Path):
 
 
 def eligible(mdl: Path) -> tuple[bool, str]:
-    """Rigid models only: IMeshes have no skinning, each group follows one bone."""
+    """Rigid non-flexed models only: IMeshes have no multi-bone skinning, facial flexes, or eyeballs."""
+    from model_screen.binary import walk_mdl
+    try:
+        parts, nflexdesc = walk_mdl(mdl.read_bytes())
+    except Exception:
+        parts, nflexdesc = [], 0
+    if nflexdesc > 0 or any(me.numflexes for ms in parts for mo in ms for me in mo.meshes):
+        return False, "facial flexes"
+    if any(getattr(mo, "eyeballs", 0) for ms in parts for mo in ms):
+        return False, "eyeballs"
     _f, _t, _bone, nb, w = vvd_records(mdl)
     if not len(nb):
         return False, "no vertices"

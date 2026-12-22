@@ -108,12 +108,23 @@ def _cleanup_cancel_file(cancel_file: Path | None) -> None:
         pass
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
 def _safe_zip_destination(root: Path, member_name: str) -> Path:
-    member = member_name.replace("\\", "/").strip("/")
+    raw = member_name.replace("\\", "/")
+    if "//" in raw:
+        raise MapScanError(f"Duplicate slash in ZIP entry path: {member_name}")
+    member = raw.strip("/")
     if not member:
         raise MapScanError("ZIP entry has an empty name")
+    if _WINDOWS_DRIVE_RE.match(member) or ":" in member.split("/", 1)[0]:
+        raise MapScanError(f"Drive-qualified ZIP entry path: {member_name}")
 
-    rel_path = Path(member)
+    # Lowercase staged paths so mixed-case pakfile entries (e.g. materials/Models/ vs materials/models/)
+    # unify identically on case-sensitive Linux filesystems (Source VFS is case-insensitive, and mapbuild
+    # restores exact original pakfile entry names and order).
+    rel_path = Path(member.lower())
     if rel_path.is_absolute() or ".." in rel_path.parts:
         raise MapScanError(f"Unsafe ZIP entry path: {member_name}")
 
@@ -284,6 +295,7 @@ def _pak_names(pak_bytes: bytes) -> list[str]:
 def _extract_pak_bytes_to_dir(pak_bytes: bytes, destination_dir: Path, cancel_file: Path | None = None) -> int:
     destination_dir.mkdir(parents=True, exist_ok=True)
     file_count = 0
+    seen_staged: set[str] = set()
 
     try:
         with zipfile.ZipFile(io.BytesIO(pak_bytes)) as archive:
@@ -300,11 +312,18 @@ def _extract_pak_bytes_to_dir(pak_bytes: bytes, destination_dir: Path, cancel_fi
                     destination = _safe_zip_destination(destination_dir, info.filename)
                 except MapScanError:
                     # a name the game cannot reach (an absolute path of the author's PC, "d:/steamlibrary/...",
-                    # or ".."; ttt_rio_triforce_a3, ttt_cape_town_revamped, ttt_greenhillzone) is not staged; the
-                    # build keeps it from the original pakfile byte for byte. Stopping here left the rest of
-                    # the pakfile out of the staging, and the rebuilt map lost it (2026-11-14).
+                    # "..", or duplicate slashes like "materials//0.vmt") is not staged; the build keeps it from
+                    # the original pakfile byte for byte. Stopping here left the rest of the pakfile out of the
+                    # staging, and the rebuilt map lost it (2026-11-14).
                     print(f"[STAGE] Not staged (name outside the game's folders): {info.filename}")
                     continue
+                rel_key = destination.relative_to(destination_dir.resolve()).as_posix().lower()
+                if rel_key in seen_staged:
+                    # Case-colliding duplicate entry in the same pakfile: keep the first staged copy and let
+                    # mapbuild preserve the second entry's original bytes verbatim.
+                    print(f"[STAGE] Not staged (case-colliding duplicate): {info.filename}")
+                    continue
+                seen_staged.add(rel_key)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(info, "r") as src, destination.open("wb") as dst:
                     src._expected_crc = None        # see _unreadable_member

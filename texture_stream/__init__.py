@@ -541,11 +541,66 @@ def convert(
             ours[p.relative_to(mat_dir).as_posix().lower()[:-4]] = p
 
     from texlab.size_bound import size_bound_refs
+    from texlab.vtf import read_vtf_size
     bound = size_bound_refs(root) & ours.keys()
     for ref in bound:
         del ours[ref]
     if bound:
         summary["kept"]["size_bound"] = len(bound)
+
+    # In hybrid map addons (maps/*.bsp present), never stream engine skybox/ or maps/
+    # textures (static BSP texture refs + frame-0 skybox draw without GMOT proxy/stub).
+    maps_dir = _find_dir(root, "maps")
+    has_bsp = bool(
+        maps_dir is not None
+        and any(p.is_file() and p.suffix.lower() == ".bsp" for p in maps_dir.rglob("*"))
+    )
+    if has_bsp:
+        map_sky = {ref for ref in ours if ref.startswith(("skybox/", "maps/"))}
+        for ref in map_sky:
+            del ours[ref]
+        if map_sky:
+            summary["kept"]["map_sky"] = len(map_sky)
+
+    # Protect lighting LUTs ($lightwarptexture/$phongwarptexture/...), EyeRefract textures
+    # ($iris/$corneatexture/$ambientoccltexture/$envmap), and small (<=256px) Eyes/Teeth textures
+    lut_params = ("$lightwarptexture", "$phongwarptexture", "$fresnelwarptexture", "$ramptexture")
+    lut_refs: set[str] = set()
+    eyerefract_refs: set[str] = set()
+    eye_teeth_refs: set[str] = set()
+    for vref, sh, _params in vmts:
+        m = resolver.material(vref)
+        if m is None:
+            continue
+        sh_l = (sh or "").lower()
+        all_t = m.all_textures()
+        if sh_l == "eyerefract":
+            eyerefract_refs.update(tref for _p, tref in all_t if tref in ours)
+        elif sh_l in ("eyes", "teeth"):
+            eye_teeth_refs.update(tref for _p, tref in all_t if tref in ours)
+        for param, tref in all_t:
+            if tref in ours and (param in lut_params or param == "$corneatexture"):
+                lut_refs.add(tref)
+
+    for reason, group in (("lut", lut_refs), ("eye_refract", eyerefract_refs - lut_refs)):
+        hit = group & ours.keys()
+        for ref in hit:
+            del ours[ref]
+        if hit:
+            summary["kept"][reason] = len(hit)
+
+    eye_small: set[str] = set()
+    for ref in list(eye_teeth_refs & ours.keys()):
+        try:
+            w, h, _m = read_vtf_size(ours[ref])
+            if max(w, h) <= 256:
+                eye_small.add(ref)
+        except Exception:
+            pass
+    for ref in eye_small:
+        del ours[ref]
+    if eye_small:
+        summary["kept"]["eye_small"] = len(eye_small)
 
     refs = {}
     for vref, _sh, params in vmts:

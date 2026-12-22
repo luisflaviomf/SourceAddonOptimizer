@@ -24,6 +24,16 @@ NEAR_DISTANCE = 10.0        # attachments and parts not authored in eye space
 
 _VIEWMODEL_LUA = re.compile(r"""ViewModel\s*=\s*["']([^"']+?\.mdl)["']""", re.IGNORECASE)
 _ATT_MODEL_LUA = re.compile(r"""\bATT\s*\.\s*Model\s*=\s*["']([^"']+?\.mdl)["']""", re.IGNORECASE)
+_VALID_HANDS_LUA = re.compile(
+    r"""AddValidHands\s*\(\s*[^,\r\n]+,\s*["']([^"']+?\.mdl)["']""",
+    re.IGNORECASE,
+)
+_VALID_MODEL_LUA = re.compile(
+    r"""(?:AddValidModel|list\s*\.\s*Set\s*\(\s*["']PlayerOptionsModel["'])\s*\(\s*[^,\r\n]+,\s*["']([^"']+?\.mdl)["']""",
+    re.IGNORECASE,
+)
+_NPC_LIST_LUA = re.compile(r"""list\s*\.\s*Set\s*\(\s*["']NPC["']""", re.IGNORECASE)
+_MODEL_FIELD_LUA = re.compile(r"""\bModel\s*=\s*["'](models/[^"']+?\.mdl)["']""", re.IGNORECASE)
 _HANDS = re.compile(r"(^|/)(c_arms|chands|c_hands|v_hands)|/(arms|hands)/", re.IGNORECASE)
 
 
@@ -60,6 +70,9 @@ def classify(addon_root: Path) -> dict[str, str]:
             if "viewmodel" in low:
                 for m in _VIEWMODEL_LUA.finditer(text):
                     out[m.group(1).replace("\\", "/").lower()] = "eye"
+            if "addvalidhands" in low:
+                for m in _VALID_HANDS_LUA.finditer(text):
+                    out[m.group(1).replace("\\", "/").lower()] = "eye"
             if "att.model" in low or "att." in low:
                 for m in _ATT_MODEL_LUA.finditer(text):
                     rel = m.group(1).replace("\\", "/").lower()
@@ -80,6 +93,34 @@ def classify(addon_root: Path) -> dict[str, str]:
             if base.startswith("w_"):
                 continue
             out[rel] = "eye" if base.startswith(("v_", "c_")) or _HANDS.search(rel) else "near"
+    return out
+
+
+def character_models(roots: list[Path] | Path) -> set[str]:
+    """Lowercase relative paths of Playermodels, c_hands, and NPC models registered in Lua."""
+    root_list = [Path(roots)] if isinstance(roots, (str, Path)) else [Path(r) for r in roots]
+    out: set[str] = set()
+    for root in root_list:
+        lua = _find_subdir(root, "lua")
+        if lua is None:
+            continue
+        for f in lua.rglob("*"):
+            if not f.is_file() or f.suffix.lower() != ".lua":
+                continue
+            try:
+                text = f.read_text(encoding="latin-1")
+            except OSError:
+                continue
+            low = text.lower()
+            if "addvalidmodel" in low or "playeroptionsmodel" in low:
+                for m in _VALID_MODEL_LUA.finditer(text):
+                    out.add(m.group(1).replace("\\", "/").lstrip("/").lower())
+            if "addvalidhands" in low:
+                for m in _VALID_HANDS_LUA.finditer(text):
+                    out.add(m.group(1).replace("\\", "/").lstrip("/").lower())
+            if _NPC_LIST_LUA.search(text):
+                for m in _MODEL_FIELD_LUA.finditer(text):
+                    out.add(m.group(1).replace("\\", "/").lstrip("/").lower())
     return out
 
 

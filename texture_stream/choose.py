@@ -36,7 +36,7 @@ STREAM_FORMATS = (13, 15, 14, 0, 1, 2, 3, 12, 16)
 ALPHA_FORMATS = (15, 14, 0, 1, 12)
 SEE = ("$translucent", "$alphatest", "$allowalphatocoverage", "$distancealpha", "$vertexalpha")
 SHADERS = ("vertexlitgeneric", "lightmappedgeneric", "unlitgeneric")
-COLOR_PROXIES = {"playercolor", "itemtintcolor", "playerweaponcolor", "modelglowcolor"}
+COLOR_PROXIES = {"playercolor", "itemtintcolor", "playerweaponcolor", "playerweaponcolorstatic", "modelglowcolor"}
 _NUM = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
 _MATPROXY = re.compile(r"""matproxy\s*\.\s*Add\s*\(\s*\{[^}]*?\bname\s*=\s*["']([^"']+)["']""", re.I | re.S)
 

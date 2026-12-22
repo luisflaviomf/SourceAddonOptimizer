@@ -28,8 +28,10 @@ MODEL_SIZE = 8
 LOD_SIZE = 12
 MESH_SIZE = 9
 STRIP_GROUP_SIZE = 25
+STRIP_GROUP_SIZE_V49 = 33
 VERTEX_SIZE = 9
 STRIP_SIZE = 27
+STRIP_SIZE_V49 = 35
 BONE_STATE_CHANGE_SIZE = 8
 
 
@@ -115,12 +117,24 @@ class VtxTreeSummary:
 
 
 class VtxReader:
-    def __init__(self, path: Path, data: bytes | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        data: bytes | None = None,
+        *,
+        strip_group_size: int | None = None,
+        strip_size: int | None = None,
+    ) -> None:
         self.path = path
         self.data = path.read_bytes() if data is None else data
+        self.strip_group_size = strip_group_size or STRIP_GROUP_SIZE
+        self.strip_size = strip_size or STRIP_SIZE
+        self._explicit_stride = strip_group_size is not None or strip_size is not None
         self.spans: list[Span] = []
         self.fixups: list[Fixup] = []
         self.strip_groups: list[StripGroup] = []
+        self._sg_spans: list[tuple[int, int]] = []
+        self._st_spans: list[tuple[int, int]] = []
 
     def require(self, offset: int, size: int, context: str) -> None:
         if offset < 0 or size < 0 or offset + size > len(self.data):
@@ -160,7 +174,51 @@ class VtxReader:
         self.mark(offset, len(value), "material_name")
         return value
 
+    def _reset_state(self, sg_size: int, st_size: int) -> None:
+        self.strip_group_size = sg_size
+        self.strip_size = st_size
+        self.spans = []
+        self.fixups = []
+        self.strip_groups = []
+        self._sg_spans = []
+        self._st_spans = []
+
+    def _header_gap_count(self) -> int:
+        gaps = 0
+        for spans in (self._sg_spans, self._st_spans):
+            s = sorted(spans)
+            for (_, e0), (s1, _) in zip(s, s[1:]):
+                if s1 - e0 == 8:
+                    gaps += 1
+        return gaps
+
     def parse(self) -> ParsedVtx:
+        if self._explicit_stride:
+            return self._parse_once()
+        # Try MDL v44-v48 (25/27) and MDL v49 (33/35); pick the valid layout with zero 8-byte header gaps
+        first_err: Exception | None = None
+        best_state = None
+        for sg_s, st_s in ((STRIP_GROUP_SIZE, STRIP_SIZE), (STRIP_GROUP_SIZE_V49, STRIP_SIZE_V49)):
+            self._reset_state(sg_s, st_s)
+            try:
+                parsed = self._parse_once()
+            except VtxOptimizeError as exc:
+                if first_err is None:
+                    first_err = exc
+                continue
+            gaps = self._header_gap_count()
+            if gaps == 0:
+                return parsed
+            if best_state is None or gaps < best_state[0]:
+                best_state = (gaps, sg_s, st_s, parsed, list(self.spans), list(self.fixups), list(self.strip_groups))
+        if best_state is not None:
+            _, sg_s, st_s, parsed, spans, fixups, sgs = best_state
+            self.strip_group_size, self.strip_size = sg_s, st_s
+            self.spans, self.fixups, self.strip_groups = spans, fixups, sgs
+            return parsed
+        raise first_err if first_err is not None else VtxOptimizeError(f"{self.path}: failed to parse VTX")
+
+    def _parse_once(self) -> ParsedVtx:
         self.mark(0, FILE_HEADER_SIZE, "file_header")
         (
             version,
@@ -301,10 +359,11 @@ class VtxReader:
             raise VtxOptimizeError("strip groups have zero offset")
         groups = base + strip_group_offset
         self.pointer(base + 4, base, groups, "strip_groups")
-        self.mark(groups, strip_group_count * STRIP_GROUP_SIZE, "strip_group_headers")
+        self.mark(groups, strip_group_count * self.strip_group_size, "strip_group_headers")
+        self._sg_spans.append((groups, groups + strip_group_count * self.strip_group_size))
         for group_index in range(strip_group_count):
             self._parse_strip_group(
-                groups + group_index * STRIP_GROUP_SIZE,
+                groups + group_index * self.strip_group_size,
                 (*location, group_index),
             )
 
@@ -346,7 +405,19 @@ class VtxReader:
             self.pointer(base + 20, base, strip_base, "strips")
         self.mark(vertex_base, vertex_count * VERTEX_SIZE, "vertices")
         self.mark(index_base, index_count * 2, "indices")
-        self.mark(strip_base, strip_count * STRIP_SIZE, "strip_headers")
+        self.mark(strip_base, strip_count * self.strip_size, "strip_headers")
+        if strip_count:
+            self._st_spans.append((strip_base, strip_base + strip_count * self.strip_size))
+        if self.strip_group_size == STRIP_GROUP_SIZE_V49:
+            topo_count, topo_offset = self.unpack("<ii", base + 25, f"strip group {location} topology")
+            topo_count = self.sane_count(int(topo_count), "topology index count")
+            topo_offset = int(topo_offset)
+            if topo_count:
+                if not topo_offset:
+                    raise VtxOptimizeError("topology indices have zero offset")
+                topo_base = base + topo_offset
+                self.pointer(base + 29, base, topo_base, "topology_indices")
+                self.mark(topo_base, topo_count * 2, "topology_indices")
 
         vertices = tuple(
             self.data[offset : offset + VERTEX_SIZE]
@@ -365,7 +436,7 @@ class VtxReader:
 
         strips: list[Strip] = []
         for strip_index in range(strip_count):
-            strip = strip_base + strip_index * STRIP_SIZE
+            strip = strip_base + strip_index * self.strip_size
             (
                 num_indices,
                 local_index_offset,
@@ -376,6 +447,8 @@ class VtxReader:
                 bone_change_count,
                 bone_change_offset,
             ) = self.unpack("<iiiihBii", strip, f"strip {location + (strip_index,)}")
+            if (int(strip_flags) & ~0x07) != 0:
+                raise VtxOptimizeError(f"invalid strip flags {strip_flags} at {location + (strip_index,)}")
             num_indices = int(num_indices)
             local_index_offset = int(local_index_offset)
             num_vertices = int(num_vertices)
@@ -606,7 +679,7 @@ def _serialize_relocated(
     replacements: dict[Span, bytes],
 ) -> bytes:
     starts = [block.start for block in blocks]
-    payload_kinds = frozenset({"vertices", "indices", "bone_state_changes", "material_name"})
+    payload_kinds = frozenset({"vertices", "indices", "bone_state_changes", "material_name", "topology_indices"})
     poolable_kinds = frozenset({"vertices", "indices", "bone_state_changes"})
     layout_order = sorted(
         blocks,
@@ -654,6 +727,12 @@ def optimize_vtx_bytes(
     stripifier = _stripifier or _Stripifier(dll_path)
     reader = VtxReader(Path("<source>"), source)
     parsed = reader.parse()
+    # MDL v49 VTX (33/35-byte headers) removed STRIP_IS_TRISTRIP and repurposed flag 0x02 as
+    # STRIP_IS_QUADLIST_REG (SubD quads), making converted v49 models render 100% invisible in GMod.
+    if reader.strip_group_size == STRIP_GROUP_SIZE_V49 or reader.strip_size == STRIP_SIZE_V49:
+        raise VtxOptimizeError(
+            "MDL v49 VTX (33/35-byte headers) repurposes strip flag 0x02 as STRIP_IS_QUADLIST_REG; keeping TRI_LIST"
+        )
     source_strips = _all_strips(parsed)
     if not source_strips:
         raise VtxOptimizeError("VTX contains no strips")
@@ -717,7 +796,12 @@ def optimize_vtx_bytes(
         replacements[index_block] = packed
 
     candidate = _serialize_relocated(source, reader, blocks, replacements)
-    candidate_parsed = VtxReader(Path("<candidate>"), candidate).parse()
+    candidate_parsed = VtxReader(
+        Path("<candidate>"),
+        candidate,
+        strip_group_size=reader.strip_group_size,
+        strip_size=reader.strip_size,
+    ).parse()
     candidate_strips = _all_strips(candidate_parsed)
     if len(candidate_strips) != converted_strips:
         raise VtxOptimizeError("candidate strip count changed after serialization")
@@ -780,9 +864,24 @@ def _optimize_file(
 ) -> dict[str, object]:
     """Convert one file in place; returns its report record (status optimized/already/skipped/failed)."""
     relative = path.relative_to(root).as_posix()
+    # MDL v49 repurposes strip flag 0x02 as STRIP_IS_QUADLIST_REG (SubD quads), making converted
+    # models invisible in GMod even when a single-strip v49 VTX passes 25/27-byte stride checks.
+    if path.name.casefold().endswith(".dx90.vtx"):
+        mdl_path = path.with_name(path.name[: -len(".dx90.vtx")] + ".mdl")
+        if mdl_path.is_file():
+            try:
+                with mdl_path.open("rb") as fh:
+                    hdr8 = fh.read(8)
+                if len(hdr8) == 8 and hdr8[:4] == b"IDST" and struct.unpack_from("<i", hdr8, 4)[0] >= 49:
+                    return {"path": relative, "status": "skipped", "reason": "v49_trilist_only"}
+            except OSError:
+                pass
     before = path.read_bytes()
     try:
-        parsed = VtxReader(path, before).parse()
+        reader = VtxReader(path, before)
+        parsed = reader.parse()
+        if reader.strip_group_size == STRIP_GROUP_SIZE_V49 or reader.strip_size == STRIP_SIZE_V49:
+            return {"path": relative, "status": "skipped", "reason": "v49_trilist_only"}
         strips = _all_strips(parsed)
         if strips and all(strip.flags == TRI_STRIP for _group, strip in strips):
             return {"path": relative, "status": "already_tristrip", "bytes": len(before)}

@@ -89,8 +89,9 @@ a = Analysis(
     hiddenimports=collect_submodules("maximum_optimizer") + collect_submodules("exact_distribution") + [
         # texlab screen-aware VTF engine: numpy-only core (lab modules with torch/numba stay out)
         "model_screen", "model_screen.cli", "model_screen.simplify", "model_screen.binary",
-        "model_screen.uvtol", "model_screen.meshopt", "model_screen.remesh", "model_screen.mirror",
-        "model_screen.gridsearch", "model_screen.runtime_materials", "vvd_engine_exact",
+        "model_screen.lod", "model_screen.uvtol", "model_screen.meshopt", "model_screen.remesh",
+        "model_screen.mirror", "model_screen.gridsearch", "model_screen.runtime_materials",
+        "vvd_engine_exact",
         "model_stream", "model_stream.encoder", "model_stream.coarse", "model_stream.geometry",
         "model_stream._native",
         "texlab", "texlab.screen_compress", "texlab.npsolve", "texlab.bcnp", "texlab.vtf",

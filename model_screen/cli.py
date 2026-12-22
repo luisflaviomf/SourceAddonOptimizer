@@ -76,8 +76,79 @@ def _resolver(addon_root: str, siblings: bool = False):
     return res
 
 
+def _bsp_static_prop_models(addon_root: Path) -> set[str]:
+    """Lowercase model paths referenced by BSP lump 35 (`sprp` static props) under addon_root/maps/.
+    Source's CStaticPropMgr renders static props directly without Lua RenderOverride, so they must
+    never be GMOS-streamed (otherwise they would appear as 2% coarse stand-in meshes)."""
+    from texlab.size_bound import map_bsps
+    bsps = map_bsps(Path(addon_root))
+    if not bsps:
+        return set()
+    import bsp_repack
+    out: set[str] = set()
+    for bsp_path in bsps:
+        try:
+            data = Path(bsp_path).read_bytes()
+            L = bsp_repack.lumps(data)
+            ofs, length = L[bsp_repack.LUMP_GAME][0], L[bsp_repack.LUMP_GAME][1]
+            if length < 4 or ofs < 0 or ofs + length > len(data):
+                continue
+            count = struct.unpack_from("<i", data, ofs)[0]
+            if count <= 0 or count > 64:
+                continue
+            for idx in range(count):
+                eo = ofs + 4 + idx * 16
+                if eo + 16 > len(data):
+                    break
+                gid, gflags, _gver, gofs, glen = struct.unpack_from("<iHHii", data, eo)
+                if gid != 1936749168 or glen < 4:  # "sprp"
+                    continue
+                if gofs < 0 or gofs + glen > len(data):
+                    continue
+                raw_sprp = data[gofs : gofs + glen]
+                if gflags & 1:
+                    raw_sprp = bsp_repack.valve_unlzma(raw_sprp)
+                if len(raw_sprp) < 4:
+                    continue
+                ndict = struct.unpack_from("<i", raw_sprp, 0)[0]
+                if ndict <= 0 or ndict > 32768 or 4 + ndict * 128 > len(raw_sprp):
+                    continue
+                for k in range(ndict):
+                    entry = raw_sprp[4 + k * 128 : 4 + (k + 1) * 128]
+                    name = entry.split(b"\0", 1)[0].decode("latin-1", errors="ignore").strip()
+                    if name:
+                        out.add(name.replace("\\", "/").lstrip("/").lower())
+        except Exception:
+            continue
+    return out
+
+
+def _inspect_skinned(mdl: Path) -> tuple[bool, float]:
+    """Return `(has_flexes_or_eyeballs, weighted_vertex_fraction)` without mutating files."""
+    from .binary import walk_mdl
+    from model_stream.encoder import vvd_records
+    has_fe = False
+    try:
+        parts, nflexdesc = walk_mdl(mdl.read_bytes())
+        has_fe = (
+            nflexdesc > 0
+            or any(me.numflexes for ms in parts for mo in ms for me in mo.meshes)
+            or any(getattr(mo, "eyeballs", 0) for ms in parts for mo in ms)
+        )
+    except Exception:
+        pass
+    w_frac = 0.0
+    try:
+        _f, _t, _b, nb, w = vvd_records(mdl)
+        if len(nb):
+            w_frac = float(((nb > 1) & (w[:, 1] > 0)).mean())
+    except Exception:
+        pass
+    return has_fe, w_frac
+
+
 def _prescan_stream(args):
-    """Pre-scan one stream candidate: flatten LODs, check eligibility, extract component hashes."""
+    """Pre-scan one stream candidate: check eligibility BEFORE mutating LODs, extract component hashes."""
     mdl_path, addon_root, out_root_str, ext = args
     mdl = Path(mdl_path)
     out_root = Path(out_root_str)
@@ -87,6 +158,9 @@ def _prescan_stream(args):
         from .binary import flatten_lods
         import model_stream
         from model_stream import encoder
+        has_fe, w_frac = _inspect_skinned(mdl)
+        if has_fe or w_frac > encoder.WEIGHTED_LIMIT:
+            return rel_l, None
         flatten_lods(mdl)
         ok, _why = encoder.eligible(mdl)
         if not ok:
@@ -105,10 +179,13 @@ def _process_one(args):
     fp_kind = args[5] if len(args) > 5 else None       # first-person model (texlab.firstperson)
     kept = args[6] if len(args) > 6 else None          # material made at run time (runtime_materials)
     pool_plan = args[7] if len(args) > 7 else None     # owner-inline GMOS v9 cross/intra-model pool plan
+    is_char = bool(args[8]) if len(args) > 8 else False  # Playermodel / c_hands / NPC registered in Lua
     from texlab.source_model import load_model
     from .binary import rewrite_model_bytes
+    from .lod import build_skinned_lods, vcache_optimize_model_bytes
     from .simplify import PROFILES, first_person, simplify_model
     from .uvtol import mesh_uv_tolerance
+    from model_stream.encoder import WEIGHTED_LIMIT
     import vvd_engine_exact
     mdl = Path(mdl_path)
     p = PROFILES[profile_name]
@@ -117,20 +194,27 @@ def _process_one(args):
     sizes0 = {ext: _size(mdl, ext) for ext in (".mdl", ".vvd", ".dx90.vtx")}
     if kept:
         # the game makes this model's look at run time (render-target picture, Lua-driven see-through
-        # surface): neither streamed nor simplified, see runtime_materials.py
+        # surface, dynamic proxy): neither streamed nor simplified, see runtime_materials.py
         return {"model": str(mdl), "ok": True, "skipped": f"material made at run time (kept): {kept}",
                 "vertices_before": 0, "vertices_after": 0, "bytes_before": sum(sizes0.values()),
                 "bytes_after": sum(sizes0.values())}
     mirror_stats = {}
+    orig_backup: dict[str, bytes] | None = None
     try:
-        if p.engine != "copy":
+        has_fe, w_frac = _inspect_skinned(mdl)
+        is_skinned_or_char = has_fe or is_char or (w_frac > WEIGHTED_LIMIT)
+        if p.engine != "copy" and not is_skinned_or_char:
             # models with LODs (VVD fixups, several VTX LODs): their LOD0 alone, then simplified like
-            # any model (were all left as they were: 303 MiB of the 2026-11-08 test bench)
+            # any model (never flatten flexed, eyeball, weighted-skinned, or character models!)
             from .binary import flatten_lods
+            stem_p = Path(str(mdl.with_suffix("")))
+            orig_backup = {e: Path(str(stem_p) + e).read_bytes() for e in (".vvd", ".dx90.vtx")}
             if flatten_lods(mdl):
                 mirror_stats["lods_flattened"] = True
+            else:
+                orig_backup = None
         streamed = None
-        if p.engine == "stream" and mode == "stream":
+        if p.engine == "stream" and mode == "stream" and not is_skinned_or_char:
             # original geometry -> data_static/gmo stream; the model keeps a coarse stand-in mesh
             import model_stream
             from texlab.packing import stream_extension
@@ -149,6 +233,25 @@ def _process_one(args):
                 mirror_stats = {"stream_skipped": f"{type(why).__name__}: {why}"}
         if streamed is not None:
             mirror_stats.update(streamed)
+        elif is_skinned_or_char:
+            # Playermodels, NPCs, ragdolls, flexed/eyeball models, and weighted c_hands:
+            # NEVER alter LOD0 vertices/flexes/weights! Build native Source multi-tier LODs +
+            # Shadow LOD on third-person high-poly models, and lossless GPU vcache on c_hands / small models.
+            built = None
+            if not fp_kind:
+                built = build_skinned_lods(mdl)
+            if built is None:
+                built = vcache_optimize_model_bytes(mdl)
+            if built is None:
+                return {"model": str(mdl), "ok": True, "skipped": "skinned/character kept exact",
+                        "vertices_before": _vvd_count(mdl), "vertices_after": _vvd_count(mdl),
+                        "bytes_before": sum(sizes0.values()), "bytes_after": sum(sizes0.values())}
+            mdl_b, vvd_b, vtx_b, st = built
+            mirror_stats["skinned_lod"] = True
+            if st.get("lods_built"):
+                mirror_stats["lods_built"] = st["lods_built"]
+                mirror_stats["lod_tris"] = st.get("lod_tris", [])
+                mirror_stats["has_shadow_lod"] = bool(st.get("has_shadow_lod"))
         elif p.engine in ("remesh", "stream"):
             from . import mirror, remesh
             resolver = _resolver(addon_root, siblings=True)
@@ -192,6 +295,10 @@ def _process_one(args):
                 "vertices_after": st["vertices_after"], "bytes_before": sum(sizes0.values()),
                 "bytes_after": sum(_size(mdl, e) for e in sizes0), **mirror_stats}
     except Exception as exc:
+        if orig_backup is not None:
+            stem_p = Path(str(mdl.with_suffix("")))
+            for e, raw_b in orig_backup.items():
+                Path(str(stem_p) + e).write_bytes(raw_b)
         for tmp in Path(str(mdl.with_suffix(""))).parent.glob(mdl.stem + ".*.modscreen.tmp"):
             tmp.unlink(missing_ok=True)
         if mirror_stats.get("stream") and out_root is not None:      # the model stays as it was
@@ -341,25 +448,30 @@ def main(argv: list[str]) -> int:
     # first-person models (weapon view models, hands, attachments): limits of the view-model camera when
     # simplified. Streamed when rigid like any model: the runtime draws view models through a RenderOverride
     # set in PreDrawViewModel (runtime.lua) and decodes the carried weapons ahead of their first draw
-    from texlab.firstperson import classify
+    from texlab.firstperson import character_models, classify
     fp = classify(src)
     fp_kinds = [fp.get(m.relative_to(out).as_posix().lower()) for m in models]
+    lua_roots = [src] + _sibling_roots(str(src), "lua")
+    char_set = character_models(lua_roots) if not copy_only else set()
+    is_chars = [m.relative_to(out).as_posix().lower() in char_set for m in models]
+    bsp_static_props = _bsp_static_prop_models(src) if (_P[args.profile].engine == "stream") else set()
     # models whose look the game makes at run time (render-target pictures, Lua-driven see-through
-    # surfaces: scopes, sight lenses, screens) stay as authored, whatever the addon or weapon base
+    # surfaces: scopes, sight lenses, screens, StatTrak/label proxies) stay as authored, whatever the addon
     kept = [None] * n
     if not copy_only:
         from texlab.materials import MaterialResolver
         from .runtime_materials import kept_reasons
         # a fresh index (not the per-process _resolver cache: this runs in the calling process)
-        kept = kept_reasons(models, MaterialResolver([src] + _sibling_roots(str(src))),
-                            [src] + _sibling_roots(str(src), "lua"))
+        kept = kept_reasons(models, MaterialResolver([src] + _sibling_roots(str(src))), lua_roots)
     if _P[args.profile].engine == "stream":
         import model_stream
         for i, m in enumerate(models):
-            if kept[i]:
+            if kept[i] or is_chars[i]:
+                continue
+            rel = m.relative_to(out).as_posix()
+            if rel.lower() in bsp_static_props:
                 continue
             size = sum(_size(m, e) for e in (".mdl", ".vvd", ".dx90.vtx"))
-            rel = m.relative_to(out).as_posix()
             if model_stream.wants_stream(rel, size, args.stream_min_kb * 1024):
                 modes[i] = "stream"
     from texlab.jobs import process_pool
@@ -385,7 +497,8 @@ def main(argv: list[str]) -> int:
                     pool_plans = _ms_enc.build_pool_plans(comp_map)
             futures = {ex.submit(_process_one, (
                 str(models[i]), str(src), args.profile, modes[i], str(out),
-                fp_kinds[i], kept[i], pool_plans.get(models[i].relative_to(out).as_posix().lower()))): i
+                fp_kinds[i], kept[i], pool_plans.get(models[i].relative_to(out).as_posix().lower()),
+                is_chars[i])): i
                 for i in order}
             for fut in as_completed(futures):
                 res = fut.result()
@@ -419,7 +532,7 @@ def main(argv: list[str]) -> int:
                             for e_c in (".mdl", ".vvd", ".dx90.vtx"):
                                 shutil.copyfile(str(stem_src) + e_c, str(stem_out) + e_c)
                             rows[i] = _process_one((str(m), str(src), args.profile, modes[i], str(out),
-                                                    fp_kinds[i], kept[i], None))
+                                                    fp_kinds[i], kept[i], None, is_chars[i]))
         manifest = {Path(r["model"]).relative_to(out).as_posix().lower(): r["stream"]
                     for r in rows if r.get("ok") and r.get("stream")}
         if manifest:

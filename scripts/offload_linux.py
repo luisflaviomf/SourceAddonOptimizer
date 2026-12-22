@@ -336,7 +336,8 @@ def main(argv: list[str] | None = None) -> int:
     transport = _pick_transport(args.transport)
 
     remote_job = f"{work_root}/{job_id}"
-    remote_addon = f"{remote_job}/addon"
+    addon_dir_name = re.sub(r"[^A-Za-z0-9._-]+", "_", src.name).strip("._-")[:64] or "addon"
+    remote_addon = f"{remote_job}/{addon_dir_name}"
     remote_work = f"{remote_job}/work"
 
     remote_job_expr = _remote_shell_expr(remote_job)
@@ -379,8 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         print("== Running remote optimization pipeline ==", flush=True)
         proc = subprocess.run(
             _ssh_base(args.host, args.ssh_option) + ["bash -s"],
-            input=script,
-            text=True,
+            input=script.encode("utf-8"),
         )
         if proc.returncode != 0:
             raise RuntimeError(f"Remote optimization pipeline failed with exit code {proc.returncode}")
